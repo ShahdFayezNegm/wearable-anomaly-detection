@@ -1,10 +1,10 @@
+
 from __future__ import annotations
 
 from argparse import ArgumentParser
 from datetime import datetime, timezone
 from pathlib import Path
 import json
-import shutil
 
 import joblib
 import numpy as np
@@ -45,44 +45,26 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 MODELS_DIR = PROJECT_ROOT / "models"
 RETRAINING_DIR = MODELS_DIR / "retraining"
 
-PREPROCESSOR_PATH = (
-    MODELS_DIR / "preprocessor.pkl"
-)
+PREPROCESSOR_PATH = MODELS_DIR / "preprocessor.pkl"
 
-TRAIN_SEQUENCES_PATH = (
-    MODELS_DIR / "train_sequences.npy"
-)
+TRAIN_SEQUENCES_PATH = MODELS_DIR / "train_sequences.npy"
 
-VAL_BASELINE_PATH = (
-    MODELS_DIR / "val_baseline_sequences.npy"
-)
+VAL_BASELINE_PATH = MODELS_DIR / "val_baseline_sequences.npy"
 
-TEST_BASELINE_PATH = (
-    MODELS_DIR / "test_baseline_sequences.npy"
-)
+CURRENT_MODEL_PATH = MODELS_DIR / "lstm_autoencoder.pt"
 
-CURRENT_MODEL_PATH = (
-    MODELS_DIR / "lstm_autoencoder.pt"
-)
+CURRENT_THRESHOLD_PATH = MODELS_DIR / "threshold.json"
 
-CURRENT_THRESHOLD_PATH = (
-    MODELS_DIR / "threshold.json"
-)
-
-CURRENT_HISTORY_PATH = (
-    MODELS_DIR / "training_history.csv"
-)
+CURRENT_HISTORY_PATH = MODELS_DIR / "training_history.csv"
 
 DEFAULT_CURRENT_DATA = (
     PROJECT_ROOT
     / "data"
     / "processed"
-    / "val_features.csv"
+    / "production_batch.csv"
 )
 
-DEFAULT_DRIFT_REPORT = (
-    MODELS_DIR / "drift_report.json"
-)
+DEFAULT_DRIFT_REPORT = MODELS_DIR / "drift_report.json"
 
 CANDIDATE_MODEL_PATH = (
     RETRAINING_DIR / "candidate_model.pt"
@@ -100,20 +82,12 @@ RETRAINING_REPORT_PATH = (
     MODELS_DIR / "retraining_report.json"
 )
 
-ARCHIVE_DIR = (
-    RETRAINING_DIR / "archive"
-)
-
 
 # ============================================================
 # Configuration
 # ============================================================
 
 DEFAULT_EPOCHS = 50
-
-# Candidate must improve test-baseline loss
-# by at least 1% before promotion.
-MIN_REQUIRED_IMPROVEMENT = 0.01
 
 
 # ============================================================
@@ -129,9 +103,7 @@ def load_sequences(
             f"Sequence file not found:\n{path}"
         )
 
-    data = np.load(
-        path
-    ).astype(np.float32)
+    data = np.load(path).astype(np.float32)
 
     if data.ndim != 3:
         raise ValueError(
@@ -139,7 +111,38 @@ def load_sequences(
             f"got shape {data.shape}"
         )
 
+    if len(data) == 0:
+        raise ValueError(
+            f"No sequences found in {path}"
+        )
+
+    if not np.isfinite(data).all():
+        raise ValueError(
+            f"Sequences contain NaN or infinite values: {path}"
+        )
+
     return data
+
+
+def validate_sequences(
+    sequences: np.ndarray,
+    name: str,
+) -> None:
+
+    if sequences.ndim != 3:
+        raise ValueError(
+            f"{name} must be a 3D array."
+        )
+
+    if len(sequences) == 0:
+        raise ValueError(
+            f"{name} contains no sequences."
+        )
+
+    if not np.isfinite(sequences).all():
+        raise ValueError(
+            f"{name} contains NaN or infinite values."
+        )
 
 
 def create_loader(
@@ -147,13 +150,16 @@ def create_loader(
     shuffle: bool,
 ) -> DataLoader:
 
+    validate_sequences(
+        sequences,
+        "DataLoader input",
+    )
+
     tensor = torch.from_numpy(
         sequences.astype(np.float32)
     )
 
-    dataset = TensorDataset(
-        tensor
-    )
+    dataset = TensorDataset(tensor)
 
     return DataLoader(
         dataset,
@@ -185,6 +191,54 @@ def load_drift_report(
 
         report = json.load(file)
 
+    if not isinstance(report, dict):
+        raise ValueError(
+            "Drift report must contain a JSON object."
+        )
+
+    if report.get("status") != "completed":
+        raise RuntimeError(
+            "Drift detection did not complete successfully. "
+            "Retraining is blocked."
+        )
+
+    if "drift_detected" not in report:
+        raise ValueError(
+            "Drift report is missing drift_detected."
+        )
+
+    if "overall_drift_rate" not in report:
+        raise ValueError(
+            "Drift report is missing overall_drift_rate."
+        )
+
+    try:
+        drift_rate = float(
+            report["overall_drift_rate"]
+        )
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "Invalid overall_drift_rate in drift report."
+        ) from exc
+
+    if not np.isfinite(drift_rate):
+        raise ValueError(
+            "overall_drift_rate must be finite."
+        )
+
+    if not 0.0 <= drift_rate <= 1.0:
+        raise ValueError(
+            "overall_drift_rate must be between 0 and 1."
+        )
+
+    if not isinstance(
+        report["drift_detected"],
+        bool,
+    ):
+        raise ValueError(
+            "drift_detected must be a boolean."
+        )
+
     return report
 
 
@@ -214,25 +268,49 @@ def build_current_sequences(
         "rb"
     ) as file:
 
-        preprocessor = joblib.load(
-            file
+        preprocessor = joblib.load(file)
+
+    required_artifacts = {
+        "feature_columns",
+        "train_medians",
+        "scaler",
+        "sequence_length",
+    }
+
+    missing_artifacts = (
+        required_artifacts - set(preprocessor)
+    )
+
+    if missing_artifacts:
+        raise ValueError(
+            "Preprocessor is missing required artifacts: "
+            f"{sorted(missing_artifacts)}"
         )
 
-    feature_columns = (
-        preprocessor["feature_columns"]
-    )
+    feature_columns = preprocessor["feature_columns"]
 
-    train_medians = (
-        preprocessor["train_medians"]
-    )
+    train_medians = preprocessor["train_medians"]
 
-    scaler = (
-        preprocessor["scaler"]
-    )
+    scaler = preprocessor["scaler"]
 
     sequence_length = int(
         preprocessor["sequence_length"]
     )
+
+    if sequence_length <= 0:
+        raise ValueError(
+            "Invalid sequence length in preprocessor."
+        )
+
+    missing_features = (
+        set(feature_columns) - set(current_df.columns)
+    )
+
+    if missing_features:
+        raise ValueError(
+            "Current batch is missing model features: "
+            f"{sorted(missing_features)}"
+        )
 
     current_df = apply_imputation(
         current_df,
@@ -246,12 +324,15 @@ def build_current_sequences(
         scaler,
     )
 
-    current_sequences = (
-        build_baseline_sequences(
-            current_df,
-            feature_columns,
-            sequence_length,
-        )
+    current_sequences = build_baseline_sequences(
+        current_df,
+        feature_columns,
+        sequence_length,
+    )
+
+    validate_sequences(
+        current_sequences,
+        "Current batch sequences",
     )
 
     print(
@@ -315,8 +396,7 @@ def load_checkpoint(
 
     if not model_path.exists():
         raise FileNotFoundError(
-            f"Model not found:\n"
-            f"{model_path}"
+            f"Model not found:\n{model_path}"
         )
 
     checkpoint = torch.load(
@@ -325,9 +405,7 @@ def load_checkpoint(
     )
 
     model = create_model(
-        input_dim=int(
-            checkpoint["input_dim"]
-        ),
+        input_dim=int(checkpoint["input_dim"]),
         device=device,
     )
 
@@ -350,6 +428,21 @@ def train_candidate(
     device: torch.device,
     epochs: int,
 ) -> dict:
+
+    validate_sequences(
+        train_sequences,
+        "Training sequences",
+    )
+
+    validate_sequences(
+        val_sequences,
+        "Validation sequences",
+    )
+
+    if train_sequences.shape[1:] != val_sequences.shape[1:]:
+        raise ValueError(
+            "Training and validation sequence shapes do not match."
+        )
 
     train_loader = create_loader(
         train_sequences,
@@ -382,10 +475,7 @@ def train_candidate(
 
     history = []
 
-    for epoch in range(
-        1,
-        epochs + 1,
-    ):
+    for epoch in range(1, epochs + 1):
 
         # ----------------------------------------------------
         # Train
@@ -398,15 +488,11 @@ def train_candidate(
 
         for (batch,) in train_loader:
 
-            batch = batch.to(
-                device
-            )
+            batch = batch.to(device)
 
             optimizer.zero_grad()
 
-            reconstruction = model(
-                batch
-            )
+            reconstruction = model(batch)
 
             loss = criterion(
                 reconstruction,
@@ -420,15 +506,13 @@ def train_candidate(
             batch_size = batch.size(0)
 
             train_loss_sum += (
-                loss.item()
-                * batch_size
+                loss.item() * batch_size
             )
 
             train_samples += batch_size
 
         train_loss = (
-            train_loss_sum
-            / train_samples
+            train_loss_sum / train_samples
         )
 
         # ----------------------------------------------------
@@ -444,13 +528,9 @@ def train_candidate(
 
             for (batch,) in val_loader:
 
-                batch = batch.to(
-                    device
-                )
+                batch = batch.to(device)
 
-                reconstruction = model(
-                    batch
-                )
+                reconstruction = model(batch)
 
                 loss = criterion(
                     reconstruction,
@@ -460,15 +540,13 @@ def train_candidate(
                 batch_size = batch.size(0)
 
                 val_loss_sum += (
-                    loss.item()
-                    * batch_size
+                    loss.item() * batch_size
                 )
 
                 val_samples += batch_size
 
         val_loss = (
-            val_loss_sum
-            / val_samples
+            val_loss_sum / val_samples
         )
 
         history.append(
@@ -489,10 +567,7 @@ def train_candidate(
         # Early stopping
         # ----------------------------------------------------
 
-        if val_loss < (
-            best_val_loss
-            - MIN_DELTA
-        ):
+        if val_loss < best_val_loss - MIN_DELTA:
 
             best_val_loss = val_loss
             best_epoch = epoch
@@ -513,29 +588,29 @@ def train_candidate(
         if patience_counter >= PATIENCE:
 
             print(
-                f"\nEarly stopping at epoch "
-                f"{epoch}."
+                f"\nEarly stopping at epoch {epoch}."
             )
 
             break
+
+    if best_epoch == 0:
+        raise RuntimeError(
+            "Candidate training did not produce a valid checkpoint."
+        )
 
     CANDIDATE_HISTORY_PATH.parent.mkdir(
         parents=True,
         exist_ok=True,
     )
 
-    pd.DataFrame(
-        history
-    ).to_csv(
+    pd.DataFrame(history).to_csv(
         CANDIDATE_HISTORY_PATH,
         index=False,
     )
 
     return {
         "best_epoch": best_epoch,
-        "best_val_loss": float(
-            best_val_loss
-        ),
+        "best_val_loss": float(best_val_loss),
     }
 
 
@@ -549,50 +624,46 @@ def calculate_candidate_threshold(
     device: torch.device,
 ) -> dict:
 
+    validate_sequences(
+        val_sequences,
+        "Validation sequences",
+    )
+
     val_loader = create_loader(
         val_sequences,
         shuffle=False,
     )
 
-    errors = (
-        calculate_reconstruction_errors(
-            model=candidate_model,
-            data_loader=val_loader,
-            device=device,
-        )
+    errors = calculate_reconstruction_errors(
+        model=candidate_model,
+        data_loader=val_loader,
+        device=device,
     )
 
-    threshold = float(
-        np.percentile(
-            errors,
-            99,
+    if len(errors) == 0 or not np.isfinite(errors).all():
+        raise ValueError(
+            "Invalid reconstruction errors for threshold calculation."
         )
+
+    threshold = float(
+        np.percentile(errors, 99)
     )
 
     statistics = {
         "threshold": threshold,
-        "method": (
-            "validation_baseline_99th_percentile"
-        ),
-        "num_validation_sequences": int(
-            len(errors)
-        ),
-        "mean_error": float(
-            np.mean(errors)
-        ),
-        "std_error": float(
-            np.std(errors)
-        ),
-        "min_error": float(
-            np.min(errors)
-        ),
-        "median_error": float(
-            np.median(errors)
-        ),
-        "max_error": float(
-            np.max(errors)
-        ),
+        "method": "validation_baseline_99th_percentile",
+        "num_validation_sequences": int(len(errors)),
+        "mean_error": float(np.mean(errors)),
+        "std_error": float(np.std(errors)),
+        "min_error": float(np.min(errors)),
+        "median_error": float(np.median(errors)),
+        "max_error": float(np.max(errors)),
     }
+
+    CANDIDATE_THRESHOLD_PATH.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
 
     with CANDIDATE_THRESHOLD_PATH.open(
         "w",
@@ -609,125 +680,27 @@ def calculate_candidate_threshold(
 
 
 # ============================================================
-# Evaluation
-# ============================================================
-
-def calculate_holdout_loss(
-    model: nn.Module,
-    test_sequences: np.ndarray,
-    device: torch.device,
-) -> float:
-
-    loader = create_loader(
-        test_sequences,
-        shuffle=False,
-    )
-
-    errors = (
-        calculate_reconstruction_errors(
-            model=model,
-            data_loader=loader,
-            device=device,
-        )
-    )
-
-    return float(
-        np.mean(errors)
-    )
-
-
-# ============================================================
-# Promotion
-# ============================================================
-
-def archive_current_artifacts(
-    timestamp: str,
-) -> Path:
-
-    archive_path = (
-        ARCHIVE_DIR
-        / timestamp
-    )
-
-    archive_path.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
-
-    for source in (
-        CURRENT_MODEL_PATH,
-        CURRENT_THRESHOLD_PATH,
-        CURRENT_HISTORY_PATH,
-    ):
-
-        if source.exists():
-
-            shutil.copy2(
-                source,
-                archive_path
-                / source.name,
-            )
-
-    return archive_path
-
-
-def promote_candidate(
-    archive_path: Path,
-) -> None:
-
-    print(
-        f"\nArchived current artifacts to:\n"
-        f"{archive_path}"
-    )
-
-    shutil.copy2(
-        CANDIDATE_MODEL_PATH,
-        CURRENT_MODEL_PATH,
-    )
-
-    shutil.copy2(
-        CANDIDATE_THRESHOLD_PATH,
-        CURRENT_THRESHOLD_PATH,
-    )
-
-    shutil.copy2(
-        CANDIDATE_HISTORY_PATH,
-        CURRENT_HISTORY_PATH,
-    )
-
-    print(
-        "\nCandidate model promoted successfully."
-    )
-
-
-# ============================================================
 # Main
 # ============================================================
 
 def main() -> None:
 
     parser = ArgumentParser(
-        description=(
-            "Drift-triggered automatic retraining."
-        )
+        description="Drift-triggered candidate retraining."
     )
 
     parser.add_argument(
         "--current-data",
         type=Path,
         default=DEFAULT_CURRENT_DATA,
-        help=(
-            "Current production-like feature batch."
-        ),
+        help="Current production-like feature batch.",
     )
 
     parser.add_argument(
         "--drift-report",
         type=Path,
         default=DEFAULT_DRIFT_REPORT,
-        help=(
-            "Drift detection JSON report."
-        ),
+        help="Drift detection JSON report.",
     )
 
     parser.add_argument(
@@ -740,9 +713,9 @@ def main() -> None:
         "--promote",
         action="store_true",
         help=(
-            "Promote only if drift exists "
-            "and the candidate improves "
-            "the holdout metric."
+            "Request candidate promotion. "
+            "Promotion remains blocked until an independent "
+            "promotion holdout is available."
         ),
     )
 
@@ -753,9 +726,7 @@ def main() -> None:
             "--epochs must be greater than zero."
         )
 
-    set_seed(
-        SEED
-    )
+    set_seed(SEED)
 
     MODELS_DIR.mkdir(
         parents=True,
@@ -768,22 +739,15 @@ def main() -> None:
     )
 
     device = torch.device(
-        "cuda"
-        if torch.cuda.is_available()
-        else "cpu"
+        "cuda" if torch.cuda.is_available() else "cpu"
     )
 
     print("=" * 70)
-    print("Drift-Triggered Automatic Retraining")
+    print("Drift-Triggered Candidate Retraining")
     print("=" * 70)
 
-    print(
-        f"Device: {device}"
-    )
-
-    print(
-        f"Epochs: {args.epochs}"
-    )
+    print(f"Device: {device}")
+    print(f"Epochs: {args.epochs}")
 
     # --------------------------------------------------------
     # 1. Read drift decision
@@ -797,40 +761,26 @@ def main() -> None:
         args.drift_report
     )
 
-    drift_detected = bool(
-        drift_report.get(
-            "drift_detected",
-            False,
-        )
-    )
+    drift_detected = drift_report["drift_detected"]
 
     print(
-        "Drift detected: "
-        f"{drift_detected}"
+        f"Drift detected: {drift_detected}"
     )
 
     print(
         "Overall drift rate: "
-        f"{drift_report.get(
-            'overall_drift_rate',
-            0.0
-        ):.2%}"
+        f"{drift_report['overall_drift_rate']:.2%}"
     )
 
     if not drift_detected:
 
-        print(
-            "\nNo drift detected."
-        )
-
-        print(
-            "Retraining skipped."
-        )
+        print("\nNo drift detected.")
+        print("Retraining skipped.")
 
         return
 
     # --------------------------------------------------------
-    # 2. Load original train/validation/test sequences
+    # 2. Load original train and validation sequences
     # --------------------------------------------------------
 
     print(
@@ -845,9 +795,10 @@ def main() -> None:
         VAL_BASELINE_PATH
     )
 
-    test_sequences = load_sequences(
-        TEST_BASELINE_PATH
-    )
+    if train_sequences.shape[1:] != val_sequences.shape[1:]:
+        raise ValueError(
+            "Train and validation sequence shapes must match."
+        )
 
     # --------------------------------------------------------
     # 3. Build current batch sequences
@@ -857,35 +808,16 @@ def main() -> None:
         "\n[3/6] Building current batch..."
     )
 
-    current_sequences = (
-        build_current_sequences(
-            args.current_data
-        )
+    current_sequences = build_current_sequences(
+        args.current_data
     )
 
-    if (
-        train_sequences.shape[1:]
-        != current_sequences.shape[1:]
-    ):
-
+    if train_sequences.shape[1:] != current_sequences.shape[1:]:
         raise ValueError(
-            "Current batch sequence shape does "
-            "not match training sequence shape.\n"
+            "Current batch sequence shape does not match "
+            "training sequence shape.\n"
             f"Train: {train_sequences.shape}\n"
             f"Current: {current_sequences.shape}"
-        )
-
-    if (
-        train_sequences.shape[1:]
-        != val_sequences.shape[1:]
-        or
-        train_sequences.shape[1:]
-        != test_sequences.shape[1:]
-    ):
-
-        raise ValueError(
-            "Train, validation, and test sequence "
-            "shapes must match."
         )
 
     # --------------------------------------------------------
@@ -927,11 +859,11 @@ def main() -> None:
     )
 
     # --------------------------------------------------------
-    # 5. Candidate evaluation
+    # 5. Calculate candidate threshold
     # --------------------------------------------------------
 
     print(
-        "\n[5/6] Evaluating candidate..."
+        "\n[5/6] Calculating candidate threshold..."
     )
 
     _, candidate_model = load_checkpoint(
@@ -939,146 +871,70 @@ def main() -> None:
         device,
     )
 
-    candidate_threshold = (
-        calculate_candidate_threshold(
-            candidate_model,
-            val_sequences,
-            device,
-        )
-    )
-
-    candidate_holdout_loss = (
-        calculate_holdout_loss(
-            candidate_model,
-            test_sequences,
-            device,
-        )
-    )
-
-    _, current_model = load_checkpoint(
-        CURRENT_MODEL_PATH,
+    candidate_threshold = calculate_candidate_threshold(
+        candidate_model,
+        val_sequences,
         device,
     )
 
-    current_holdout_loss = (
-        calculate_holdout_loss(
-            current_model,
-            test_sequences,
-            device,
-        )
-    )
-
-    improvement = (
-        current_holdout_loss
-        - candidate_holdout_loss
-    )
-
-    improvement_rate = (
-        improvement
-        / current_holdout_loss
-        if current_holdout_loss > 0
-        else 0.0
-    )
-
-    evaluation_passed = (
-        improvement_rate
-        >= MIN_REQUIRED_IMPROVEMENT
-    )
-
-    print(
-        f"\nCurrent holdout loss   : "
-        f"{current_holdout_loss:.6f}"
-    )
-
-    print(
-        f"Candidate holdout loss : "
-        f"{candidate_holdout_loss:.6f}"
-    )
-
-    print(
-        f"Improvement rate       : "
-        f"{improvement_rate:.2%}"
-    )
-
-    print(
-        f"Required improvement   : "
-        f"{MIN_REQUIRED_IMPROVEMENT:.2%}"
-    )
-
-    print(
-        f"Evaluation gate        : "
-        f"{evaluation_passed}"
-    )
-
     # --------------------------------------------------------
-    # 6. Optional promotion
+    # 6. Promotion safety gate
     # --------------------------------------------------------
 
     promoted = False
     archive_path = None
 
+    promotion_blocked = bool(args.promote)
+
     if args.promote:
 
-        if evaluation_passed:
+        print(
+            "\nCandidate promotion blocked."
+        )
 
-            timestamp = (
-                datetime.now(
-                    timezone.utc
-                ).strftime(
-                    "%Y%m%dT%H%M%SZ"
-                )
-            )
+        print(
+            "No independent promotion holdout is available."
+        )
 
-            archive_path = (
-                archive_current_artifacts(
-                    timestamp
-                )
-            )
+        print(
+            "The TEST set is reserved for final evaluation."
+        )
 
-            promote_candidate(
-                archive_path
-            )
-
-            promoted = True
-
-        else:
-
-            print(
-                "\nCandidate rejected."
-            )
-
-            print(
-                "Current production model remains active."
-            )
+        print(
+            "The current production model remains unchanged."
+        )
 
     else:
 
-        print(
-            "\nPromotion disabled."
-        )
+        print("\nPromotion disabled.")
+
+    print(
+        "\nCandidate model saved successfully."
+    )
+
+    print(
+        "Candidate threshold saved successfully."
+    )
 
     # --------------------------------------------------------
-    # Report
+    # Retraining report
     # --------------------------------------------------------
 
     report = {
         "timestamp_utc": (
-            datetime.now(
-                timezone.utc
-            ).isoformat()
+            datetime.now(timezone.utc).isoformat()
         ),
         "device": str(device),
         "epochs": int(args.epochs),
+
+        "drift_status": drift_report["status"],
         "drift_detected": drift_detected,
         "overall_drift_rate": float(
-            drift_report.get(
-                "overall_drift_rate",
-                0.0,
-            )
+            drift_report["overall_drift_rate"]
         ),
-        "current_data": str(
-            args.current_data
-        ),
+
+        "current_data": str(args.current_data),
+
         "original_train_sequences": int(
             len(train_sequences)
         ),
@@ -1091,54 +947,38 @@ def main() -> None:
         "validation_sequences": int(
             len(val_sequences)
         ),
-        "test_baseline_sequences": int(
-            len(test_sequences)
-        ),
+
         "candidate_best_epoch": int(
-            training_result[
-                "best_epoch"
-            ]
+            training_result["best_epoch"]
         ),
         "candidate_best_val_loss": float(
-            training_result[
-                "best_val_loss"
-            ]
+            training_result["best_val_loss"]
         ),
         "candidate_threshold": float(
-            candidate_threshold[
-                "threshold"
-            ]
+            candidate_threshold["threshold"]
         ),
-        "current_holdout_loss": float(
-            current_holdout_loss
-        ),
-        "candidate_holdout_loss": float(
-            candidate_holdout_loss
-        ),
-        "improvement": float(
-            improvement
-        ),
-        "improvement_rate": float(
-            improvement_rate
-        ),
-        "minimum_required_improvement": (
-            MIN_REQUIRED_IMPROVEMENT
-        ),
-        "evaluation_passed": bool(
-            evaluation_passed
-        ),
-        "promotion_requested": bool(
-            args.promote
-        ),
-        "promoted": bool(
-            promoted
-        ),
-        "archive_path": (
-            str(archive_path)
-            if archive_path
+
+        "candidate_trained": True,
+        "candidate_saved": CANDIDATE_MODEL_PATH.exists(),
+
+        "independent_promotion_holdout_available": False,
+        "promotion_requested": bool(args.promote),
+        "promotion_blocked": promotion_blocked,
+        "promotion_block_reason": (
+            "No independent promotion holdout is available."
+            if promotion_blocked
             else None
         ),
+
+        "evaluation_passed": None,
+        "promoted": False,
+        "archive_path": None,
     }
+
+    RETRAINING_REPORT_PATH.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
 
     with RETRAINING_REPORT_PATH.open(
         "w",
