@@ -99,20 +99,24 @@ def looks_like_header(row: list[str]) -> bool:
 # Validate one session
 # ============================================================
 
+
 def validate_session(session_path: Path) -> dict:
     """
     Validate one wearable session.
-
-    Returns:
-        {
-            "status": "PASS" | "WARNING" | "FAIL",
-            "warnings": [...],
-            "errors": [...]
-        }
     """
 
     warnings = []
     errors = []
+
+    # Check whether session directory exists
+    if not session_path.exists() or not session_path.is_dir():
+        return {
+            "status": "FAIL",
+            "warnings": [],
+            "errors": [
+                f"Session directory not found: {session_path}"
+            ],
+        }
 
     # --------------------------------------------------------
     # 1. Check required files
@@ -123,6 +127,7 @@ def validate_session(session_path: Path) -> dict:
         for file in session_path.iterdir()
         if file.is_file()
     }
+
 
     missing_files = EXPECTED_FILES - actual_files
 
