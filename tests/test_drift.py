@@ -1,5 +1,7 @@
+
 import numpy as np
 import pandas as pd
+import pytest
 
 from src.monitoring.drift import detect_drift
 
@@ -70,6 +72,9 @@ def test_no_drift_when_reference_equals_current():
         "current.csv",
     )
 
+    assert report["status"] == "completed"
+    assert report["features_checked"] == len(DRIFT_FEATURES)
+    assert report["valid_features"] == len(DRIFT_FEATURES)
     assert report["drifted_feature_count"] == 0
     assert report["overall_drift_rate"] == 0.0
     assert report["drift_detected"] is False
@@ -93,7 +98,9 @@ def test_synthetic_drift_is_detected():
         if not np.isfinite(feature_std) or feature_std == 0:
             continue
 
-        current[feature] = current[feature] + feature_std * 3
+        current[feature] = (
+            current[feature] + feature_std * 3
+        )
 
     report = detect_drift(
         reference,
@@ -102,6 +109,62 @@ def test_synthetic_drift_is_detected():
         "synthetic_drift.csv",
     )
 
+    assert report["status"] == "completed"
     assert report["drifted_feature_count"] >= 9
     assert report["overall_drift_rate"] >= 0.20
     assert report["drift_detected"] is True
+
+
+def test_insufficient_data_does_not_report_no_drift():
+    reference = make_reference_data()
+    current = make_reference_data(rows=10)
+
+    report = detect_drift(
+        reference,
+        current,
+        "reference.csv",
+        "small_batch.csv",
+    )
+
+    assert report["status"] == "insufficient_data"
+    assert report["valid_features"] == 0
+    assert report["invalid_features"] == DRIFT_FEATURES
+    assert report["drift_detected"] is False
+
+
+def test_missing_feature_raises_schema_error():
+    reference = make_reference_data()
+    current = reference.drop(
+        columns=["ACC_X_mean"]
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="Feature schema mismatch",
+    ):
+        detect_drift(
+            reference,
+            current,
+            "reference.csv",
+            "missing_feature.csv",
+        )
+
+
+def test_unexpected_numeric_feature_raises_schema_error():
+    reference = make_reference_data()
+    current = reference.copy()
+
+    current["NEW_FEATURE"] = np.random.default_rng(
+        42
+    ).normal(size=len(current))
+
+    with pytest.raises(
+        ValueError,
+        match="Feature schema mismatch",
+    ):
+        detect_drift(
+            reference,
+            current,
+            "reference.csv",
+            "extra_feature.csv",
+        )
