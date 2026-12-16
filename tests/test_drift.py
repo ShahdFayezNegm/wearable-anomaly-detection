@@ -128,7 +128,7 @@ def test_insufficient_data_does_not_report_no_drift():
 
     assert report["status"] == "insufficient_data"
     assert report["valid_features"] == 0
-    assert report["invalid_features"] == DRIFT_FEATURES
+    assert set(report["invalid_features"]) == set(DRIFT_FEATURES)
     assert report["drift_detected"] is False
 
 
