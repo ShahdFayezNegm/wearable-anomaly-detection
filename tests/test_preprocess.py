@@ -8,13 +8,16 @@ from src.data.preprocess import (
 )
 
 
+START_TIMESTAMP = "2020-01-01 00:00:00"
+
+
 def test_standard_sensor_preserves_original_sample_positions(
     tmp_path,
 ):
     file_path = tmp_path / "HR.csv"
 
     file_path.write_text(
-        "1000\n"
+        f"{START_TIMESTAMP}\n"
         "4\n"
         "70\n"
         "72\n"
@@ -31,10 +34,10 @@ def test_standard_sensor_preserves_original_sample_positions(
 
     expected_timestamps = pd.to_datetime(
         [
-            "1970-01-01 00:16:40.000",
-            "1970-01-01 00:16:40.250",
-            "1970-01-01 00:16:40.750",
-            "1970-01-01 00:16:41.000",
+            "2020-01-01 00:00:00.000",
+            "2020-01-01 00:00:00.250",
+            "2020-01-01 00:00:00.750",
+            "2020-01-01 00:00:01.000",
         ]
     )
 
@@ -56,7 +59,7 @@ def test_acc_preserves_original_sample_positions(
     file_path = tmp_path / "ACC.csv"
 
     file_path.write_text(
-        "1000\n"
+        f"{START_TIMESTAMP}\n"
         "2\n"
         "1,2,3\n"
         "4,5,6\n"
@@ -70,10 +73,10 @@ def test_acc_preserves_original_sample_positions(
 
     expected_timestamps = pd.to_datetime(
         [
-            "1970-01-01 00:16:40.000",
-            "1970-01-01 00:16:40.500",
-            "1970-01-01 00:16:41.500",
-            "1970-01-01 00:16:42.000",
+            "2020-01-01 00:00:00.000",
+            "2020-01-01 00:00:00.500",
+            "2020-01-01 00:00:01.500",
+            "2020-01-01 00:00:02.000",
         ]
     )
 
