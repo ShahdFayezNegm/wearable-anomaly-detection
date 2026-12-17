@@ -30,42 +30,86 @@ jobs:
         run: |
           python -m pytest -q
 
-      - name: Check required pipeline inputs
-        id: artifacts
-        shell: bash
+      - name: Download PhysioNet dataset
+        run: |
+          DATASET_PARENT="data/raw/wearable-device-dataset-from-induced-stress-and-structured-exercise-sessions-1.0.1"
+
+          mkdir -p "$DATASET_PARENT"
+
+          wget \
+            -r -N -c -np \
+            -nH \
+            --cut-dirs=3 \
+            -R "index.html*" \
+            -P "$DATASET_PARENT" \
+            https://physionet.org/files/wearable-device-dataset/1.0.1/Wearable_Dataset/
+
+          test -d "$DATASET_PARENT/Wearable_Dataset"
+
+          echo "PhysioNet dataset downloaded successfully."
+
+      - name: Validate downloaded dataset
+        run: |
+          DATASET_ROOT="data/raw/wearable-device-dataset-from-induced-stress-and-structured-exercise-sessions-1.0.1/Wearable_Dataset"
+
+          for folder in STRESS AEROBIC ANAEROBIC; do
+            if [ ! -d "$DATASET_ROOT/$folder" ]; then
+              echo "::error::Missing dataset folder: $folder"
+              exit 1
+            fi
+          done
+
+          echo "All expected dataset folders are available."
+
+      - name: Preprocess raw wearable data
+        run: |
+          python -m src.data.preprocess
+
+      - name: Build 10-second features
+        run: |
+          python -m src.features.build_features
+
+      - name: Apply protocol labels
+        run: |
+          python -m src.data.label_protocol
+
+      - name: Split data by participants
+        run: |
+          python -m src.data.split
+
+      - name: Prepare model sequences
+        run: |
+          python -m src.models.prepare_sequences
+
+      - name: Train baseline LSTM Autoencoder
+        run: |
+          python -m src.models.train
+
+      - name: Validate pipeline artifacts
         run: |
           required=(
             "data/processed/train_features.csv"
             "models/preprocessor.pkl"
             "models/train_sequences.npy"
             "models/val_baseline_sequences.npy"
+            "models/lstm_autoencoder.pt"
+            "models/threshold.json"
           )
-
-          missing=0
 
           for file in "${required[@]}"; do
             if [ ! -f "$file" ]; then
-              echo "::warning::Missing required input: $file"
-              missing=1
+              echo "::error::Missing pipeline artifact: $file"
+              exit 1
             fi
           done
 
-          if [ "$missing" -eq 1 ]; then
-            echo "Required inputs are unavailable."
-            echo "Drift detection and retraining will be skipped."
-            echo "available=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "All required inputs are available."
-            echo "available=true" >> "$GITHUB_OUTPUT"
-          fi
+          echo "All pipeline artifacts were generated successfully."
 
       - name: Generate synthetic production batch
-        if: steps.artifacts.outputs.available == 'true'
         run: |
           python -m src.monitoring.generate_production_batch
 
       - name: Run drift detection
-        if: steps.artifacts.outputs.available == 'true'
         run: |
           python -m src.monitoring.drift \
             --reference "data/processed/train_features.csv" \
@@ -74,12 +118,12 @@ jobs:
 
       - name: Check drift decision
         id: drift
-        if: steps.artifacts.outputs.available == 'true'
         shell: bash
         run: |
           python - <<'PY'
           import json
           import os
+          import math
 
           report_path = "models/drift_report.json"
 
@@ -95,16 +139,17 @@ jobs:
           detected = report.get("drift_detected")
 
           if not isinstance(detected, bool):
-              raise ValueError(
-                  "Invalid drift_detected value in drift report."
-              )
+              raise ValueError("Invalid drift_detected value.")
 
           rate = report.get("overall_drift_rate")
 
-          if not isinstance(rate, (int, float)):
-              raise ValueError(
-                  "Invalid overall_drift_rate in drift report."
-              )
+          if (
+              isinstance(rate, bool)
+              or not isinstance(rate, (int, float))
+              or not math.isfinite(rate)
+              or not 0 <= rate <= 1
+          ):
+              raise ValueError("Invalid overall_drift_rate.")
 
           print(f"Drift detected: {detected}")
           print(f"Overall drift rate: {rate:.2%}")
@@ -114,26 +159,26 @@ jobs:
               "a",
               encoding="utf-8",
           ) as f:
-              f.write(
-                  f"detected={str(detected).lower()}\n"
-              )
+              f.write(f"detected={str(detected).lower()}\n")
           PY
 
       - name: Run candidate retraining
-        if: >
-          steps.artifacts.outputs.available == 'true' &&
-          steps.drift.outputs.detected == 'true'
+        if: steps.drift.outputs.detected == 'true'
         run: |
           python -m src.monitoring.retrain \
             --current-data "data/processed/production_batch.csv" \
             --epochs 50
 
-      - name: Upload MLOps reports and candidate artifacts
-        if: always() && steps.artifacts.outputs.available == 'true'
+      - name: Upload MLOps reports and model artifacts
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: mlops-run-${{ github.run_number }}
           path: |
+            models/lstm_autoencoder.pt
+            models/preprocessor.pkl
+            models/threshold.json
+            models/training_history.csv
             models/drift_report.json
             models/retraining_report.json
             models/retraining/candidate_model.pt
