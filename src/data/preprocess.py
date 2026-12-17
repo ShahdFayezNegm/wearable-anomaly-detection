@@ -1,3 +1,4 @@
+
 from pathlib import Path
 from typing import Optional
 
@@ -81,6 +82,9 @@ def read_standard_sensor(
         row 1 -> start timestamp
         row 2 -> sampling frequency
         remaining rows -> sensor values
+
+    Original sample positions are preserved when malformed
+    rows are encountered, preventing timestamp compression.
     """
 
     with file_path.open(
@@ -88,11 +92,7 @@ def read_standard_sensor(
         encoding="utf-8"
     ) as file:
 
-        lines = [
-            line.strip()
-            for line in file
-            if line.strip()
-        ]
+        lines = file.readlines()
 
     if len(lines) < 3:
         raise ValueError(
@@ -104,7 +104,7 @@ def read_standard_sensor(
     # --------------------------------------------------------
 
     start_timestamp = parse_timestamp(
-        lines[0].split(",")[0]
+        lines[0].strip().split(",")[0]
     )
 
     # --------------------------------------------------------
@@ -112,10 +112,13 @@ def read_standard_sensor(
     # --------------------------------------------------------
 
     sampling_rate = float(
-        lines[1].split(",")[0].strip()
+        lines[1].strip().split(",")[0]
     )
 
-    if sampling_rate <= 0:
+    if (
+        not np.isfinite(sampling_rate)
+        or sampling_rate <= 0
+    ):
         raise ValueError(
             f"{file_path.name}: invalid sampling rate "
             f"{sampling_rate}"
@@ -125,40 +128,40 @@ def read_standard_sensor(
     # Sensor values
     # --------------------------------------------------------
 
-    values = []
-
-    for line in lines[2:]:
-
-        try:
-            value = float(
-                line.split(",")[0].strip()
-            )
-
-            if np.isfinite(value):
-                values.append(value)
-
-        except ValueError:
-            # Ignore malformed/header-like rows.
-            continue
-
-    if not values:
-        raise ValueError(
-            f"{file_path.name} contains no valid numeric values."
-        )
-
-    # --------------------------------------------------------
-    # Create timestamps
-    # --------------------------------------------------------
-
     sample_period = pd.to_timedelta(
         1 / sampling_rate,
         unit="s"
     )
 
-    timestamps = (
-        start_timestamp
-        + np.arange(len(values)) * sample_period
-    )
+    timestamps = []
+    values = []
+
+    for sample_index, line in enumerate(lines[2:]):
+
+        try:
+            value = float(
+                line.strip().split(",")[0]
+            )
+
+            if not np.isfinite(value):
+                continue
+
+        except (ValueError, IndexError):
+            continue
+
+        # Preserve the original sample position.
+        timestamp = (
+            start_timestamp
+            + sample_index * sample_period
+        )
+
+        timestamps.append(timestamp)
+        values.append(value)
+
+    if not values:
+        raise ValueError(
+            f"{file_path.name} contains no valid numeric values."
+        )
 
     dataframe = pd.DataFrame(
         {
@@ -183,6 +186,9 @@ def read_acc(file_path: Path) -> pd.DataFrame:
         row 1 -> start timestamp
         row 2 -> sampling frequency
         remaining rows -> X,Y,Z
+
+    Original sample positions are preserved when malformed
+    rows are encountered, preventing timestamp compression.
     """
 
     with file_path.open(
@@ -190,11 +196,7 @@ def read_acc(file_path: Path) -> pd.DataFrame:
         encoding="utf-8"
     ) as file:
 
-        lines = [
-            line.strip()
-            for line in file
-            if line.strip()
-        ]
+        lines = file.readlines()
 
     if len(lines) < 3:
         raise ValueError(
@@ -205,23 +207,22 @@ def read_acc(file_path: Path) -> pd.DataFrame:
     # Start timestamp
     # --------------------------------------------------------
 
-    timestamp_values = lines[0].split(",")
-
     start_timestamp = parse_timestamp(
-        timestamp_values[0]
+        lines[0].strip().split(",")[0]
     )
 
     # --------------------------------------------------------
     # Sampling frequency
     # --------------------------------------------------------
 
-    sampling_rate_values = lines[1].split(",")
-
     sampling_rate = float(
-        sampling_rate_values[0].strip()
+        lines[1].strip().split(",")[0]
     )
 
-    if sampling_rate <= 0:
+    if (
+        not np.isfinite(sampling_rate)
+        or sampling_rate <= 0
+    ):
         raise ValueError(
             f"ACC.csv: invalid sampling rate "
             f"{sampling_rate}"
@@ -231,30 +232,42 @@ def read_acc(file_path: Path) -> pd.DataFrame:
     # Data rows
     # --------------------------------------------------------
 
+    sample_period = pd.to_timedelta(
+        1 / sampling_rate,
+        unit="s"
+    )
+
+    timestamps = []
     rows = []
 
-    for line in lines[2:]:
+    for sample_index, line in enumerate(lines[2:]):
 
         parts = [
             part.strip()
-            for part in line.split(",")
+            for part in line.strip().split(",")
         ]
 
         if len(parts) != 3:
             continue
 
         try:
-            x = float(parts[0])
-            y = float(parts[1])
-            z = float(parts[2])
+            x, y, z = map(float, parts)
 
         except ValueError:
             continue
 
-        if not all(
+        if not np.all(
             np.isfinite([x, y, z])
         ):
             continue
+
+        # Preserve the original sample position.
+        timestamp = (
+            start_timestamp
+            + sample_index * sample_period
+        )
+
+        timestamps.append(timestamp)
 
         rows.append(
             (x, y, z)
@@ -268,20 +281,6 @@ def read_acc(file_path: Path) -> pd.DataFrame:
     values = np.asarray(
         rows,
         dtype=float
-    )
-
-    # --------------------------------------------------------
-    # Create timestamps
-    # --------------------------------------------------------
-
-    sample_period = pd.to_timedelta(
-        1 / sampling_rate,
-        unit="s"
-    )
-
-    timestamps = (
-        start_timestamp
-        + np.arange(len(values)) * sample_period
     )
 
     dataframe = pd.DataFrame(
@@ -317,23 +316,10 @@ def read_ibi(
     """
     Read IBI data.
 
-    IMPORTANT:
     The first column of IBI.csv is a time offset in seconds,
     NOT an absolute datetime.
 
-    Example:
-
-        75.609375,0.781250
-        76.390625,0.781250
-
-    The first value is the number of seconds from the
-    recording start, while the second value is the IBI.
-
-    Malformed rows such as:
-
-        1684532969.0, IBI
-
-    are ignored safely.
+    Malformed rows are ignored safely.
     """
 
     if not file_path.exists():
@@ -560,11 +546,6 @@ def preprocess_session(
     )
 
     if ibi is not None:
-
-        # ----------------------------------------------------
-        # Keep IBI only inside the physiological recording
-        # period.
-        # ----------------------------------------------------
 
         start_time = merged.index.min()
         end_time = merged.index.max()
