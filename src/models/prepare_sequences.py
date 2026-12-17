@@ -1,3 +1,4 @@
+
 from pathlib import Path
 
 import joblib
@@ -41,6 +42,10 @@ TEST_EVAL_SEQUENCES_FILE = (
 # ============================================================
 
 SEQUENCE_LENGTH = 12
+
+EXPECTED_WINDOW_INTERVAL = pd.Timedelta(
+    seconds=10
+)
 
 EXCLUDE_COLUMNS = {
     "timestamp",
@@ -177,7 +182,7 @@ def fit_train_medians(
     Learn imputation values from TRAIN only.
     """
 
-    return (
+    medians = (
         train_df[feature_columns]
         .replace(
             [np.inf, -np.inf],
@@ -185,6 +190,18 @@ def fit_train_medians(
         )
         .median()
     )
+
+    if medians.isna().any():
+        invalid_features = medians[
+            medians.isna()
+        ].index.tolist()
+
+        raise ValueError(
+            "Cannot calculate TRAIN medians for: "
+            f"{invalid_features}"
+        )
+
+    return medians
 
 
 def apply_imputation(
@@ -275,6 +292,50 @@ def apply_scaler(
 
 
 # ============================================================
+# Sequence helpers
+# ============================================================
+
+def append_segment_sequences(
+    values: np.ndarray,
+    sequence_length: int,
+    sequences: list,
+) -> None:
+    """
+    Append sliding-window sequences from one continuous segment.
+    """
+
+    if len(values) < sequence_length:
+        return
+
+    for start in range(
+        len(values) - sequence_length + 1
+    ):
+
+        end = start + sequence_length
+
+        sequences.append(
+            values[start:end]
+        )
+
+
+def stack_sequences(
+    sequences: list,
+) -> np.ndarray:
+    """
+    Stack collected sequences into a float32 array.
+    """
+
+    if not sequences:
+        raise RuntimeError(
+            "No sequences were created."
+        )
+
+    return np.stack(
+        sequences
+    ).astype(np.float32)
+
+
+# ============================================================
 # Build sequences
 # ============================================================
 
@@ -287,11 +348,18 @@ def build_sequences(
     Build temporal sequences.
 
     Sequences never cross:
-        - participant
-        - session
-        - activity
-        - subject/session boundaries
+        - participant boundaries
+        - subject boundaries
+        - session boundaries
+        - timestamp gaps
+
+    Expected interval between consecutive windows: 10 seconds.
     """
+
+    if sequence_length <= 0:
+        raise ValueError(
+            "sequence_length must be greater than zero."
+        )
 
     sequences = []
 
@@ -312,43 +380,55 @@ def build_sequences(
             .reset_index(drop=True)
         )
 
-        values = (
-            group[feature_columns]
-            .to_numpy(
-                dtype=np.float32
-            )
+        timestamps = pd.to_datetime(
+            group["timestamp"]
+        )
+
+        values = group[
+            feature_columns
+        ].to_numpy(
+            dtype=np.float32
         )
 
         if len(values) < sequence_length:
             continue
 
-        for start in range(
-            len(values)
-            - sequence_length
-            + 1
+        segment_start = 0
+
+        for index in range(
+            1,
+            len(group),
         ):
 
-            end = (
-                start
-                + sequence_length
+            time_difference = (
+                timestamps.iloc[index]
+                - timestamps.iloc[index - 1]
             )
 
-            sequence = values[
-                start:end
-            ]
+            if (
+                time_difference
+                != EXPECTED_WINDOW_INTERVAL
+            ):
 
-            sequences.append(
-                sequence
-            )
+                append_segment_sequences(
+                    values[
+                        segment_start:index
+                    ],
+                    sequence_length,
+                    sequences,
+                )
 
-    if not sequences:
-        raise RuntimeError(
-            "No sequences were created."
+                segment_start = index
+
+        append_segment_sequences(
+            values[segment_start:],
+            sequence_length,
+            sequences,
         )
 
-    return np.stack(
+    return stack_sequences(
         sequences
-    ).astype(np.float32)
+    )
 
 
 # ============================================================
@@ -361,20 +441,128 @@ def build_baseline_sequences(
     sequence_length: int,
 ) -> np.ndarray:
     """
-    Build sequences using only windows marked as baseline.
+    Build baseline-only sequences.
 
-    A sequence is accepted only when all its windows are
-    baseline windows.
+    A sequence must never cross:
+        - non-baseline windows
+        - protocol-stage boundaries
+        - timestamp gaps
+        - participant/session boundaries
+
+    Original temporal order is preserved.
     """
 
-    baseline_df = df[
-        df["is_baseline"] == True
-    ].copy()
+    if sequence_length <= 0:
+        raise ValueError(
+            "sequence_length must be greater than zero."
+        )
 
-    return build_sequences(
-        baseline_df,
-        feature_columns,
-        sequence_length,
+    sequences = []
+
+    grouped = df.groupby(
+        [
+            "participant_id",
+            "subject_id",
+            "session_type",
+        ],
+        sort=False,
+    )
+
+    for _, group in grouped:
+
+        group = (
+            group
+            .sort_values("timestamp")
+            .reset_index(drop=True)
+        )
+
+        timestamps = pd.to_datetime(
+            group["timestamp"]
+        )
+
+        baseline_flags = (
+            group["is_baseline"]
+            .fillna(False)
+            .astype(bool)
+            .to_numpy()
+        )
+
+        stages = (
+            group["protocol_stage"]
+            .astype("string")
+            .fillna("__MISSING_STAGE__")
+            .to_numpy()
+        )
+
+        values = group[
+            feature_columns
+        ].to_numpy(
+            dtype=np.float32
+        )
+
+        segment_start = None
+
+        for index in range(
+            len(group)
+        ):
+
+            if not baseline_flags[index]:
+
+                if segment_start is not None:
+
+                    append_segment_sequences(
+                        values[
+                            segment_start:index
+                        ],
+                        sequence_length,
+                        sequences,
+                    )
+
+                    segment_start = None
+
+                continue
+
+            if segment_start is None:
+
+                segment_start = index
+                continue
+
+            time_difference = (
+                timestamps.iloc[index]
+                - timestamps.iloc[index - 1]
+            )
+
+            stage_changed = (
+                stages[index]
+                != stages[index - 1]
+            )
+
+            if (
+                time_difference
+                != EXPECTED_WINDOW_INTERVAL
+                or stage_changed
+            ):
+
+                append_segment_sequences(
+                    values[
+                        segment_start:index
+                    ],
+                    sequence_length,
+                    sequences,
+                )
+
+                segment_start = index
+
+        if segment_start is not None:
+
+            append_segment_sequences(
+                values[segment_start:],
+                sequence_length,
+                sequences,
+            )
+
+    return stack_sequences(
+        sequences
     )
 
 
@@ -504,10 +692,6 @@ def main() -> None:
         feature_columns,
     )
 
-    # --------------------------------------------------------
-    # Apply scaler
-    # --------------------------------------------------------
-
     train_df = apply_scaler(
         train_df,
         feature_columns,
@@ -560,12 +744,6 @@ def main() -> None:
         SEQUENCE_LENGTH,
     )
 
-    # Evaluation sequences are grouped by complete session.
-    #
-    # They contain baseline + protocol windows.
-    # The model will later calculate anomaly scores for
-    # these sequences.
-
     val_eval_sequences = build_sequences(
         val_df,
         feature_columns,
@@ -579,7 +757,7 @@ def main() -> None:
     )
 
     # --------------------------------------------------------
-    # 8. Save artifacts
+    # 8. Save preprocessing artifacts
     # --------------------------------------------------------
 
     print(
