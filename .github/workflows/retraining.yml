@@ -1,10 +1,8 @@
-name: Drift Detection and Automatic Retraining
+
+name: Drift Detection and Candidate Retraining
 
 on:
   workflow_dispatch:
-
-  schedule:
-    - cron: "0 2 * * 1"
 
 permissions:
   contents: read
@@ -32,43 +30,47 @@ jobs:
         run: |
           python -m pytest -q
 
-      - name: Check required MLOps artifacts
+      - name: Check required pipeline inputs
         id: artifacts
         shell: bash
         run: |
           required=(
-            "models/lstm_autoencoder.pt"
+            "data/processed/train_features.csv"
             "models/preprocessor.pkl"
-            "models/threshold.json"
             "models/train_sequences.npy"
             "models/val_baseline_sequences.npy"
-            "models/test_baseline_sequences.npy"
-            "models/drift_report.json"
           )
 
           missing=0
 
           for file in "${required[@]}"; do
             if [ ! -f "$file" ]; then
-              echo "::warning::Missing artifact: $file"
+              echo "::warning::Missing required input: $file"
               missing=1
             fi
           done
 
           if [ "$missing" -eq 1 ]; then
-            echo "Artifacts unavailable in repository."
-            echo "Skipping drift detection and automatic retraining."
-
+            echo "Required inputs are unavailable."
+            echo "Drift detection and retraining will be skipped."
             echo "available=false" >> "$GITHUB_OUTPUT"
           else
-            echo "All required artifacts are available."
+            echo "All required inputs are available."
             echo "available=true" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Generate synthetic production batch
+        if: steps.artifacts.outputs.available == 'true'
+        run: |
+          python -m src.monitoring.generate_production_batch
 
       - name: Run drift detection
         if: steps.artifacts.outputs.available == 'true'
         run: |
-          python -m src.monitoring.drift
+          python -m src.monitoring.drift \
+            --reference "data/processed/train_features.csv" \
+            --current "data/processed/production_batch.csv" \
+            --output "models/drift_report.json"
 
       - name: Check drift decision
         id: drift
@@ -79,25 +81,33 @@ jobs:
           import json
           import os
 
-          with open(
-              "models/drift_report.json",
-              "r",
-              encoding="utf-8",
-          ) as f:
+          report_path = "models/drift_report.json"
+
+          with open(report_path, "r", encoding="utf-8") as f:
               report = json.load(f)
 
-          detected = bool(
-              report["drift_detected"]
-          )
+          if report.get("status") != "completed":
+              raise RuntimeError(
+                  "Drift detection did not complete successfully. "
+                  f"Status: {report.get('status')}"
+              )
 
-          print(
-              f"Drift detected: {detected}"
-          )
+          detected = report.get("drift_detected")
 
-          print(
-              "Overall drift rate: "
-              f"{report['overall_drift_rate']:.2%}"
-          )
+          if not isinstance(detected, bool):
+              raise ValueError(
+                  "Invalid drift_detected value in drift report."
+              )
+
+          rate = report.get("overall_drift_rate")
+
+          if not isinstance(rate, (int, float)):
+              raise ValueError(
+                  "Invalid overall_drift_rate in drift report."
+              )
+
+          print(f"Drift detected: {detected}")
+          print(f"Overall drift rate: {rate:.2%}")
 
           with open(
               os.environ["GITHUB_OUTPUT"],
@@ -109,22 +119,24 @@ jobs:
               )
           PY
 
-      - name: Run automatic retraining
+      - name: Run candidate retraining
         if: >
           steps.artifacts.outputs.available == 'true' &&
           steps.drift.outputs.detected == 'true'
         run: |
           python -m src.monitoring.retrain \
             --current-data "data/processed/production_batch.csv" \
-            --epochs 50 \
-            --promote
+            --epochs 50
 
-      - name: Upload retraining report
+      - name: Upload MLOps reports and candidate artifacts
         if: always() && steps.artifacts.outputs.available == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: retraining-report
+          name: mlops-run-${{ github.run_number }}
           path: |
             models/drift_report.json
             models/retraining_report.json
+            models/retraining/candidate_model.pt
+            models/retraining/candidate_threshold.json
+            models/retraining/candidate_history.csv
           if-no-files-found: ignore
