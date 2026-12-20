@@ -6,6 +6,7 @@ import pytest
 from src.models.prepare_sequences import (
     build_sequences,
     build_baseline_sequences,
+    build_sequence_metadata,
 )
 
 
@@ -61,8 +62,6 @@ def make_dataframe(
 # ============================================================
 
 def test_build_sequences_with_contiguous_windows():
-    """Contiguous 10-second windows should form valid sequences."""
-
     df = make_dataframe(
         timestamps=[
             "2026-01-01 10:00:00",
@@ -90,8 +89,6 @@ def test_build_sequences_with_contiguous_windows():
 
 
 def test_build_sequences_must_not_cross_time_gaps():
-    """A sequence must not cross a gap larger than 10 seconds."""
-
     df = make_dataframe(
         timestamps=[
             "2026-01-01 10:00:00",
@@ -113,8 +110,6 @@ def test_build_sequences_must_not_cross_time_gaps():
 
 
 def test_baseline_sequences_must_not_cross_stress_windows():
-    """Baseline sequences must not combine windows separated by stress."""
-
     df = make_dataframe(
         timestamps=[
             "2026-01-01 10:00:00",
@@ -160,8 +155,6 @@ def test_baseline_sequences_must_not_cross_stress_windows():
 
 
 def test_baseline_sequences_must_not_cross_protocol_stages():
-    """Different baseline stages must remain separate."""
-
     df = make_dataframe(
         timestamps=[
             "2026-01-01 10:00:00",
@@ -201,8 +194,6 @@ def test_baseline_sequences_must_not_cross_protocol_stages():
 
 
 def test_baseline_sequences_must_not_cross_time_gaps():
-    """Baseline windows separated by a time gap must remain separate."""
-
     df = make_dataframe(
         timestamps=[
             "2026-01-01 10:00:00",
@@ -224,8 +215,6 @@ def test_baseline_sequences_must_not_cross_time_gaps():
 
 
 def test_sequences_must_not_cross_sessions():
-    """Sequences must not combine rows from different sessions."""
-
     df = make_dataframe(
         timestamps=[
             "2026-01-01 10:00:00",
@@ -248,13 +237,7 @@ def test_sequences_must_not_cross_sessions():
         )
 
 
-# ============================================================
-# Additional tests
-# ============================================================
-
 def test_sequences_must_not_cross_participants():
-    """Sequences must not combine rows from different participants."""
-
     df = make_dataframe(
         timestamps=[
             "2026-01-01 10:00:00",
@@ -282,8 +265,6 @@ def test_sequences_must_not_cross_participants():
 
 
 def test_sequences_preserve_chronological_order():
-    """Sequences should be created in chronological order."""
-
     df = make_dataframe(
         timestamps=[
             "2026-01-01 10:00:20",
@@ -323,11 +304,7 @@ def test_sequences_preserve_chronological_order():
         -1,
     ],
 )
-def test_sequence_length_must_be_positive(
-    sequence_length,
-):
-    """Invalid sequence lengths must raise ValueError."""
-
+def test_sequence_length_must_be_positive(sequence_length):
     df = make_dataframe(
         timestamps=[
             "2026-01-01 10:00:00",
@@ -352,5 +329,202 @@ def test_sequence_length_must_be_positive(
         build_baseline_sequences(
             df,
             FEATURE_COLUMNS,
+            sequence_length,
+        )
+
+
+# ============================================================
+# Sequence metadata alignment tests
+# ============================================================
+
+def test_sequence_metadata_matches_sequences_with_time_gaps():
+    """Metadata must follow the same time-gap segmentation as sequences."""
+
+    df = make_dataframe(
+        timestamps=[
+            "2026-01-01 10:00:00",
+            "2026-01-01 10:00:10",
+            "2026-01-01 10:00:30",
+            "2026-01-01 10:00:40",
+        ],
+        values=[0, 1, 2, 3],
+        stages=[
+            "BASELINE",
+            "BASELINE",
+            "STROOP",
+            "STROOP",
+        ],
+    )
+
+    sequences = build_sequences(
+        df,
+        FEATURE_COLUMNS,
+        sequence_length=2,
+    )
+
+    metadata = build_sequence_metadata(
+        df,
+        sequence_length=2,
+    )
+
+    assert len(metadata) == len(sequences) == 2
+
+    assert metadata["timestamp"].tolist() == [
+        pd.Timestamp("2026-01-01 10:00:10"),
+        pd.Timestamp("2026-01-01 10:00:40"),
+    ]
+
+    assert metadata["protocol_stage"].tolist() == [
+        "BASELINE",
+        "STROOP",
+    ]
+
+
+def test_sequence_metadata_preserves_chronological_order():
+    """Metadata endpoints must follow the same sorted order as sequences."""
+
+    df = make_dataframe(
+        timestamps=[
+            "2026-01-01 10:00:20",
+            "2026-01-01 10:00:00",
+            "2026-01-01 10:00:30",
+            "2026-01-01 10:00:10",
+        ],
+        values=[2, 0, 3, 1],
+    )
+
+    sequences = build_sequences(
+        df,
+        FEATURE_COLUMNS,
+        sequence_length=3,
+    )
+
+    metadata = build_sequence_metadata(
+        df,
+        sequence_length=3,
+    )
+
+    assert len(metadata) == len(sequences) == 2
+
+    assert metadata["timestamp"].tolist() == [
+        pd.Timestamp("2026-01-01 10:00:20"),
+        pd.Timestamp("2026-01-01 10:00:30"),
+    ]
+
+
+def test_sequence_metadata_must_not_cross_participants():
+    """Metadata must remain aligned when multiple participants exist."""
+
+    df = make_dataframe(
+        timestamps=[
+            "2026-01-01 10:00:00",
+            "2026-01-01 10:00:10",
+            "2026-01-01 10:00:00",
+            "2026-01-01 10:00:10",
+        ],
+        participants=[
+            "P01",
+            "P01",
+            "P02",
+            "P02",
+        ],
+        values=[0, 1, 2, 3],
+    )
+
+    sequences = build_sequences(
+        df,
+        FEATURE_COLUMNS,
+        sequence_length=2,
+    )
+
+    metadata = build_sequence_metadata(
+        df,
+        sequence_length=2,
+    )
+
+    assert len(metadata) == len(sequences) == 2
+
+    assert metadata["participant_id"].tolist() == [
+        "P01",
+        "P02",
+    ]
+
+    assert metadata["timestamp"].tolist() == [
+        pd.Timestamp("2026-01-01 10:00:10"),
+        pd.Timestamp("2026-01-01 10:00:10"),
+    ]
+
+
+def test_sequence_metadata_must_not_cross_subjects_or_sessions():
+    """Metadata must respect the same grouping boundaries as sequences."""
+
+    df = make_dataframe(
+        timestamps=[
+            "2026-01-01 10:00:00",
+            "2026-01-01 10:00:10",
+            "2026-01-01 10:00:00",
+            "2026-01-01 10:00:10",
+        ],
+        subjects=[
+            "S01",
+            "S01",
+            "S02",
+            "S02",
+        ],
+        sessions=[
+            "STRESS",
+            "STRESS",
+            "AEROBIC",
+            "AEROBIC",
+        ],
+    )
+
+    sequences = build_sequences(
+        df,
+        FEATURE_COLUMNS,
+        sequence_length=2,
+    )
+
+    metadata = build_sequence_metadata(
+        df,
+        sequence_length=2,
+    )
+
+    assert len(metadata) == len(sequences) == 2
+
+    assert metadata["subject_id"].tolist() == [
+        "S01",
+        "S02",
+    ]
+
+    assert metadata["session_type"].tolist() == [
+        "STRESS",
+        "AEROBIC",
+    ]
+
+
+@pytest.mark.parametrize(
+    "sequence_length",
+    [
+        0,
+        -1,
+    ],
+)
+def test_sequence_metadata_requires_positive_sequence_length(
+    sequence_length,
+):
+    df = make_dataframe(
+        timestamps=[
+            "2026-01-01 10:00:00",
+            "2026-01-01 10:00:10",
+        ]
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="sequence_length must be greater than zero",
+    ):
+        build_sequence_metadata(
+            df,
             sequence_length,
         )
