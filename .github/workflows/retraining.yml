@@ -67,6 +67,67 @@ jobs:
           echo "PhysioNet dataset download completed."
 
       # ======================================================
+      # 3. Download PhysioNet dataset with retry
+      # ======================================================
+
+      - name: Download PhysioNet dataset
+        shell: bash
+        run: |
+          DATASET_PARENT="data/raw/wearable-device-dataset-from-induced-stress-and-structured-exercise-sessions-1.0.1"
+
+          mkdir -p "$DATASET_PARENT"
+
+          DOWNLOAD_SUCCESS=false
+
+          for attempt in 1 2 3; do
+            echo "=================================================="
+            echo "PhysioNet download attempt $attempt/3"
+            echo "=================================================="
+
+            if wget \
+              -r -N -c -np \
+              -nH \
+              --cut-dirs=3 \
+              -R "index.html*" \
+              --tries=10 \
+              --waitretry=10 \
+              --timeout=60 \
+              --read-timeout=60 \
+              --retry-connrefused \
+              --retry-on-http-error=429,500,502,503,504 \
+              -P "$DATASET_PARENT" \
+              https://physionet.org/files/wearable-device-dataset/1.0.1/Wearable_Dataset/; then
+
+              DOWNLOAD_SUCCESS=true
+              echo "PhysioNet download completed successfully."
+              break
+
+            else
+              DOWNLOAD_EXIT_CODE=$?
+
+              echo "::warning::Download attempt $attempt failed with exit code $DOWNLOAD_EXIT_CODE."
+
+              if [ "$attempt" -lt 3 ]; then
+                WAIT_TIME=$((attempt * 15))
+                echo "Waiting ${WAIT_TIME} seconds before retry..."
+                sleep "$WAIT_TIME"
+              fi
+            fi
+          done
+
+          if [ "$DOWNLOAD_SUCCESS" != "true" ]; then
+            echo "::error::PhysioNet download failed after 3 attempts."
+            exit 1
+          fi
+
+          if [ ! -d "$DATASET_PARENT/Wearable_Dataset" ]; then
+            echo "::error::Wearable_Dataset directory was not created."
+            exit 1
+          fi
+
+          echo "PhysioNet dataset download completed and directory verified."
+
+      # ======================================================
       # 4. Validate dataset
       # ======================================================
 
