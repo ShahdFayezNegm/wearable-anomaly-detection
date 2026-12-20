@@ -91,6 +91,59 @@ DEFAULT_EPOCHS = 50
 
 
 # ============================================================
+# Candidate artifact cleanup
+# ============================================================
+
+def clear_candidate_artifacts() -> None:
+    """
+    Remove candidate artifacts from previous runs.
+
+    This function intentionally does not remove or modify
+    the currently deployed model, threshold, or training history.
+    """
+
+    candidate_paths = [
+        CANDIDATE_MODEL_PATH,
+        CANDIDATE_THRESHOLD_PATH,
+        CANDIDATE_HISTORY_PATH,
+    ]
+
+    print("\nCleaning previous candidate artifacts...")
+
+    for path in candidate_paths:
+
+        if path.exists():
+
+            if not path.is_file():
+                raise RuntimeError(
+                    "Expected a candidate artifact file, "
+                    f"but found a non-file path:\n{path}"
+                )
+
+            path.unlink()
+
+            print(f"Removed: {path.name}")
+
+        else:
+
+            print(f"Not found, skipping: {path.name}")
+
+    remaining_files = [
+        path.name
+        for path in candidate_paths
+        if path.exists()
+    ]
+
+    if remaining_files:
+        raise RuntimeError(
+            "Candidate cleanup was incomplete. "
+            f"Remaining files: {remaining_files}"
+        )
+
+    print("Previous candidate artifacts cleaned successfully.")
+
+
+# ============================================================
 # Data utilities
 # ============================================================
 
@@ -847,6 +900,12 @@ def main() -> None:
         f"{len(combined_train):,}"
     )
 
+    # --------------------------------------------------------
+    # 5. Remove artifacts from previous candidate runs
+    # --------------------------------------------------------
+
+    clear_candidate_artifacts()
+
     print(
         "\n[4/6] Training candidate model..."
     )
@@ -859,7 +918,7 @@ def main() -> None:
     )
 
     # --------------------------------------------------------
-    # 5. Calculate candidate threshold
+    # 6. Calculate candidate threshold
     # --------------------------------------------------------
 
     print(
@@ -878,7 +937,7 @@ def main() -> None:
     )
 
     # --------------------------------------------------------
-    # 6. Promotion safety gate
+    # 7. Promotion safety gate
     # --------------------------------------------------------
 
     promoted = False
