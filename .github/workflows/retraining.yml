@@ -12,6 +12,10 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+      # ======================================================
+      # 1. Checkout and environment
+      # ======================================================
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -26,9 +30,17 @@ jobs:
           pip install -e .
           pip install pytest
 
+      # ======================================================
+      # 2. Tests
+      # ======================================================
+
       - name: Run tests
         run: |
           python -m pytest -q
+
+      # ======================================================
+      # 3. Download PhysioNet dataset
+      # ======================================================
 
       - name: Download PhysioNet dataset
         run: |
@@ -54,6 +66,10 @@ jobs:
 
           echo "PhysioNet dataset download completed."
 
+      # ======================================================
+      # 4. Validate dataset
+      # ======================================================
+
       - name: Validate downloaded dataset
         run: |
           DATASET_ROOT="data/raw/wearable-device-dataset-from-induced-stress-and-structured-exercise-sessions-1.0.1/Wearable_Dataset"
@@ -66,6 +82,10 @@ jobs:
           done
 
           echo "Dataset folders verified."
+
+      # ======================================================
+      # 5. Data pipeline
+      # ======================================================
 
       - name: Preprocess raw wearable data
         run: |
@@ -83,21 +103,36 @@ jobs:
         run: |
           python -m src.data.split
 
+      # ======================================================
+      # 6. Prepare sequences
+      # ======================================================
+
       - name: Prepare model sequences
         run: |
           python -m src.models.prepare_sequences
+
+      # ======================================================
+      # 7. Train baseline model
+      # ======================================================
 
       - name: Train baseline LSTM Autoencoder
         run: |
           python -m src.models.train
 
+      # ======================================================
+      # 8. Validate pipeline artifacts
+      # ======================================================
+
       - name: Validate pipeline artifacts
+        shell: bash
         run: |
           required=(
             "data/processed/train_features.csv"
+            "data/processed/val_features.csv"
             "models/preprocessor.pkl"
             "models/train_sequences.npy"
             "models/val_baseline_sequences.npy"
+            "models/val_eval_sequences.npy"
             "models/lstm_autoencoder.pt"
             "models/threshold.json"
           )
@@ -111,9 +146,77 @@ jobs:
 
           echo "All pipeline artifacts were generated successfully."
 
+      # ======================================================
+      # 9. Validation-only anomaly detection
+      # ======================================================
+
+      - name: Run validation anomaly detection
+        run: |
+          python - <<'PY'
+          from src.models.detect_anomalies import (
+              load_model,
+              load_threshold,
+              detect_split,
+              VAL_EVAL_SEQUENCES_PATH,
+              VAL_SPLIT_PATH,
+              VAL_OUTPUT_PATH,
+          )
+
+          print("=" * 70)
+          print("Validation-Only Anomaly Detection")
+          print("=" * 70)
+
+          model = load_model()
+          threshold = load_threshold()
+
+          results = detect_split(
+              split_name="Validation",
+              sequence_path=VAL_EVAL_SEQUENCES_PATH,
+              metadata_path=VAL_SPLIT_PATH,
+              output_path=VAL_OUTPUT_PATH,
+              model=model,
+              threshold=threshold,
+          )
+
+          if results.empty:
+              raise RuntimeError(
+                  "Validation anomaly detection produced no results."
+              )
+
+          if results["reconstruction_error"].isna().any():
+              raise RuntimeError(
+                  "Validation reconstruction errors contain NaN values."
+              )
+
+          if not results["reconstruction_error"].map(
+              lambda value: value == value and abs(value) != float("inf")
+          ).all():
+              raise RuntimeError(
+                  "Validation reconstruction errors contain invalid values."
+              )
+
+          if len(results) != len(
+              __import__("numpy").load(VAL_EVAL_SEQUENCES_PATH)
+          ):
+              raise RuntimeError(
+                  "Validation results count does not match sequence count."
+              )
+
+          print("\nValidation anomaly detection completed successfully.")
+          print(f"Results saved to: {VAL_OUTPUT_PATH}")
+          PY
+
+      # ======================================================
+      # 10. Generate synthetic production batch
+      # ======================================================
+
       - name: Generate synthetic production batch
         run: |
           python -m src.monitoring.generate_production_batch
+
+      # ======================================================
+      # 11. Drift detection
+      # ======================================================
 
       - name: Run drift detection
         run: |
@@ -121,6 +224,10 @@ jobs:
             --reference "data/processed/train_features.csv" \
             --current "data/processed/production_batch.csv" \
             --output "models/drift_report.json"
+
+      # ======================================================
+      # 12. Validate drift decision
+      # ======================================================
 
       - name: Check drift decision
         id: drift
@@ -174,12 +281,20 @@ jobs:
               )
           PY
 
+      # ======================================================
+      # 13. Candidate retraining
+      # ======================================================
+
       - name: Run candidate retraining
         if: steps.drift.outputs.detected == 'true'
         run: |
           python -m src.monitoring.retrain \
             --current-data "data/processed/production_batch.csv" \
             --epochs 50
+
+      # ======================================================
+      # 14. Upload MLOps artifacts
+      # ======================================================
 
       - name: Upload MLOps reports and model artifacts
         if: always()
@@ -191,6 +306,7 @@ jobs:
             models/preprocessor.pkl
             models/threshold.json
             models/training_history.csv
+            models/val_anomaly_results.csv
             models/drift_report.json
             models/retraining_report.json
             models/retraining/candidate_model.pt
