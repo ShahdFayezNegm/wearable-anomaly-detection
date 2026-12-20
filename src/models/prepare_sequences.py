@@ -56,6 +56,15 @@ EXCLUDE_COLUMNS = {
     "is_baseline",
 }
 
+METADATA_COLUMNS = [
+    "timestamp",
+    "subject_id",
+    "participant_id",
+    "session_type",
+    "protocol_stage",
+    "is_baseline",
+]
+
 
 # ============================================================
 # Load split
@@ -429,6 +438,144 @@ def build_sequences(
     return stack_sequences(
         sequences
     )
+
+
+# ============================================================
+# Build sequence metadata
+# ============================================================
+
+def build_sequence_metadata(
+    df: pd.DataFrame,
+    sequence_length: int,
+) -> pd.DataFrame:
+    """
+    Build metadata corresponding exactly to build_sequences().
+
+    Each metadata row represents the END of one sequence.
+
+    The function follows the same:
+        - group ordering
+        - chronological sorting
+        - timestamp-gap segmentation
+        - sliding-window construction
+
+    Therefore, metadata row i corresponds to sequence i.
+    """
+
+    if sequence_length <= 0:
+        raise ValueError(
+            "sequence_length must be greater than zero."
+        )
+
+    missing_columns = [
+        column
+        for column in METADATA_COLUMNS
+        if column not in df.columns
+    ]
+
+    if missing_columns:
+        raise ValueError(
+            "Missing metadata columns: "
+            f"{missing_columns}"
+        )
+
+    metadata_rows = []
+
+    grouped = df.groupby(
+        [
+            "participant_id",
+            "subject_id",
+            "session_type",
+        ],
+        sort=False,
+    )
+
+    for _, group in grouped:
+
+        group = (
+            group
+            .sort_values("timestamp")
+            .reset_index(drop=True)
+        )
+
+        timestamps = pd.to_datetime(
+            group["timestamp"]
+        )
+
+        if len(group) < sequence_length:
+            continue
+
+        segment_start = 0
+
+        for index in range(
+            1,
+            len(group),
+        ):
+
+            time_difference = (
+                timestamps.iloc[index]
+                - timestamps.iloc[index - 1]
+            )
+
+            if (
+                time_difference
+                != EXPECTED_WINDOW_INTERVAL
+            ):
+
+                segment_end = index
+
+                if (
+                    segment_end - segment_start
+                    >= sequence_length
+                ):
+
+                    for end_idx in range(
+                        segment_start + sequence_length - 1,
+                        segment_end,
+                    ):
+
+                        row = group.iloc[end_idx]
+
+                        metadata_rows.append(
+                            {
+                                column: row[column]
+                                for column in METADATA_COLUMNS
+                            }
+                        )
+
+                segment_start = index
+
+        # Process the final continuous segment.
+        segment_end = len(group)
+
+        if (
+            segment_end - segment_start
+            >= sequence_length
+        ):
+
+            for end_idx in range(
+                segment_start + sequence_length - 1,
+                segment_end,
+            ):
+
+                row = group.iloc[end_idx]
+
+                metadata_rows.append(
+                    {
+                        column: row[column]
+                        for column in METADATA_COLUMNS
+                    }
+                )
+
+    if not metadata_rows:
+        raise RuntimeError(
+            "No sequences were created."
+        )
+
+    return pd.DataFrame(
+        metadata_rows,
+        columns=METADATA_COLUMNS,
+    ).reset_index(drop=True)
 
 
 # ============================================================
