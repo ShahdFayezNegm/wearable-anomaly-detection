@@ -1,3 +1,4 @@
+
 from pathlib import Path
 import json
 
@@ -7,6 +8,7 @@ import torch
 from torch.utils.data import DataLoader, TensorDataset
 
 from src.models.lstm_autoencoder import LSTMAutoencoder
+from src.models.prepare_sequences import build_sequence_metadata
 
 
 # ============================================================
@@ -20,8 +22,6 @@ PROCESSED_DIR = PROJECT_ROOT / "data" / "processed"
 
 MODEL_PATH = MODELS_DIR / "lstm_autoencoder.pt"
 THRESHOLD_PATH = MODELS_DIR / "threshold.json"
-
-VAL_FEATURES_PATH = PROCESSED_DIR / "wearable_features_labeled.csv"
 
 VAL_SPLIT_PATH = PROCESSED_DIR / "val_features.csv"
 TEST_SPLIT_PATH = PROCESSED_DIR / "test_features.csv"
@@ -55,6 +55,7 @@ DEVICE = torch.device(
 # ============================================================
 
 def load_model():
+
     if not MODEL_PATH.exists():
         raise FileNotFoundError(
             f"Model not found:\n{MODEL_PATH}"
@@ -87,6 +88,7 @@ def load_model():
 # ============================================================
 
 def load_threshold() -> float:
+
     if not THRESHOLD_PATH.exists():
         raise FileNotFoundError(
             f"Threshold file not found:\n{THRESHOLD_PATH}"
@@ -97,9 +99,17 @@ def load_threshold() -> float:
         "r",
         encoding="utf-8",
     ) as file:
+
         data = json.load(file)
 
-    return float(data["threshold"])
+    threshold = float(data["threshold"])
+
+    if not np.isfinite(threshold) or threshold <= 0:
+        raise ValueError(
+            f"Invalid anomaly threshold: {threshold}"
+        )
+
+    return threshold
 
 
 # ============================================================
@@ -110,6 +120,13 @@ def predict_reconstruction_errors(
     model,
     sequences,
 ):
+
+    if len(sequences) == 0:
+        raise ValueError(
+            "Cannot calculate reconstruction errors "
+            "for an empty sequence array."
+        )
+
     dataset = TensorDataset(
         torch.from_numpy(
             sequences.astype(np.float32)
@@ -149,18 +166,19 @@ def predict_reconstruction_errors(
 
 
 # ============================================================
-# Build sequence metadata
+# Load and build sequence metadata
 # ============================================================
 
-def build_sequence_metadata(
+def load_sequence_metadata(
     split_path: Path,
     expected_count: int,
 ):
     """
-    Reconstruct metadata in the same sliding-window order used
-    for the evaluation sequences.
-
-    Metadata is attached to the END of each sequence.
+    Load split metadata and generate sequence metadata
+    using exactly the same window construction rules
+    as build_sequences().
+    
+    Metadata is attached to the final row of each sequence.
     """
 
     if not split_path.exists():
@@ -191,67 +209,47 @@ def build_sequence_metadata(
         )
 
     df["timestamp"] = pd.to_datetime(
-        df["timestamp"]
+        df["timestamp"],
+        errors="raise",
     )
 
-    # Participant ID may already exist.
+    # --------------------------------------------------------
+    # Participant ID
+    # --------------------------------------------------------
+
     if "participant_id" not in df.columns:
+
         df["participant_id"] = (
             df["subject_id"]
             .astype(str)
-            .str.replace(r"_(a|b)$", "", regex=True)
+            .str.replace(
+                r"_(a|b)$",
+                "",
+                regex=True,
+            )
         )
 
-    metadata_rows = []
+    # --------------------------------------------------------
+    # Build metadata using shared sequence logic
+    # --------------------------------------------------------
 
-    # Keep the same natural ordering used in the CSV.
-    group_columns = [
-        "participant_id",
-        "session_type",
-        "subject_id",
-    ]
-
-    for _, group in df.groupby(
-        group_columns,
-        sort=False,
-    ):
-
-        group = group.sort_values(
-            "timestamp"
-        ).reset_index(drop=True)
-
-        if len(group) < SEQUENCE_LENGTH:
-            continue
-
-        for end_idx in range(
-            SEQUENCE_LENGTH - 1,
-            len(group),
-        ):
-
-            row = group.iloc[end_idx]
-
-            metadata_rows.append(
-                {
-                    "timestamp": row["timestamp"],
-                    "subject_id": row["subject_id"],
-                    "participant_id": row["participant_id"],
-                    "session_type": row["session_type"],
-                    "protocol_stage": row["protocol_stage"],
-                    "is_baseline": bool(row["is_baseline"]),
-                }
-            )
-
-    metadata = pd.DataFrame(
-        metadata_rows
+    metadata = build_sequence_metadata(
+        df=df,
+        sequence_length=SEQUENCE_LENGTH,
     )
 
+    # --------------------------------------------------------
+    # Validate alignment
+    # --------------------------------------------------------
+
     if len(metadata) != expected_count:
+
         raise ValueError(
             "\nSequence/metadata count mismatch.\n"
             f"Expected sequences : {expected_count}\n"
             f"Metadata rows       : {len(metadata)}\n\n"
-            "This means the metadata ordering does not exactly "
-            "match the sequence construction."
+            "The evaluation sequences and metadata "
+            "were generated using different window counts."
         )
 
     return metadata
@@ -269,9 +267,14 @@ def detect_split(
     model,
     threshold: float,
 ):
+
     print("\n" + "=" * 70)
     print(f"{split_name} Anomaly Detection")
     print("=" * 70)
+
+    # --------------------------------------------------------
+    # Load sequences
+    # --------------------------------------------------------
 
     if not sequence_path.exists():
         raise FileNotFoundError(
@@ -306,11 +309,17 @@ def detect_split(
         sequences=sequences,
     )
 
+    if len(errors) != len(sequences):
+        raise ValueError(
+            "Reconstruction error count does not match "
+            "the number of input sequences."
+        )
+
     # --------------------------------------------------------
     # Metadata
     # --------------------------------------------------------
 
-    metadata = build_sequence_metadata(
+    metadata = load_sequence_metadata(
         split_path=metadata_path,
         expected_count=len(errors),
     )
@@ -347,6 +356,7 @@ def detect_split(
     # --------------------------------------------------------
 
     total = len(results)
+
     anomalies = int(
         results["is_anomaly"].sum()
     )
