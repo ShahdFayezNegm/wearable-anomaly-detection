@@ -1,3 +1,4 @@
+
 from pathlib import Path
 import json
 import random
@@ -21,6 +22,9 @@ MODELS_DIR = PROJECT_ROOT / "models"
 
 TRAIN_SEQUENCES_PATH = MODELS_DIR / "train_sequences.npy"
 VAL_BASELINE_PATH = MODELS_DIR / "val_baseline_sequences.npy"
+CALIBRATION_BASELINE_PATH = (
+    MODELS_DIR / "calibration_baseline_sequences.npy"
+)
 
 MODEL_PATH = MODELS_DIR / "lstm_autoencoder.pt"
 HISTORY_PATH = MODELS_DIR / "training_history.csv"
@@ -41,6 +45,8 @@ LATENT_DIM = 32
 NUM_LAYERS = 2
 DROPOUT = 0.2
 
+THRESHOLD_PERCENTILE = 99
+
 
 # ============================================================
 # Reproducibility
@@ -56,6 +62,66 @@ def set_seed(seed: int = 42) -> None:
 
 
 # ============================================================
+# Load and validate sequences
+# ============================================================
+
+def load_sequences(
+    path: Path,
+    split_name: str,
+) -> np.ndarray:
+    """Load and validate one sequence dataset."""
+
+    if not path.exists():
+        raise FileNotFoundError(
+            f"{split_name} sequences not found:\n{path}"
+        )
+
+    sequences = np.load(path).astype(np.float32)
+
+    if sequences.ndim != 3:
+        raise ValueError(
+            f"{split_name} sequences must have 3 dimensions. "
+            f"Received shape: {sequences.shape}"
+        )
+
+    if len(sequences) == 0:
+        raise ValueError(
+            f"{split_name} sequences are empty."
+        )
+
+    if not np.isfinite(sequences).all():
+        raise ValueError(
+            f"{split_name} sequences contain NaN or infinite values."
+        )
+
+    return sequences
+
+
+def validate_sequence_shapes(
+    train_sequences: np.ndarray,
+    val_sequences: np.ndarray,
+    calibration_sequences: np.ndarray,
+) -> None:
+    """Ensure all datasets have compatible sequence dimensions."""
+
+    expected_shape = train_sequences.shape[1:]
+
+    datasets = {
+        "VALIDATION": val_sequences,
+        "CALIBRATION": calibration_sequences,
+    }
+
+    for name, sequences in datasets.items():
+
+        if sequences.shape[1:] != expected_shape:
+            raise ValueError(
+                f"{name} sequence shape does not match TRAIN.\n"
+                f"TRAIN: {train_sequences.shape}\n"
+                f"{name}: {sequences.shape}"
+            )
+
+
+# ============================================================
 # Reconstruction Error
 # ============================================================
 
@@ -64,6 +130,7 @@ def calculate_reconstruction_errors(
     data_loader: DataLoader,
     device: torch.device,
 ) -> np.ndarray:
+    """Calculate mean squared reconstruction error per sequence."""
 
     model.eval()
 
@@ -77,15 +144,26 @@ def calculate_reconstruction_errors(
 
             reconstruction = model(batch)
 
-            # Mean squared error per sequence
             batch_errors = torch.mean(
                 (batch - reconstruction) ** 2,
-                dim=(1, 2)
+                dim=(1, 2),
             )
 
             errors.extend(batch_errors.cpu().numpy())
 
-    return np.asarray(errors, dtype=np.float32)
+    errors = np.asarray(errors, dtype=np.float32)
+
+    if len(errors) == 0:
+        raise RuntimeError(
+            "No reconstruction errors were calculated."
+        )
+
+    if not np.isfinite(errors).all():
+        raise RuntimeError(
+            "Reconstruction errors contain non-finite values."
+        )
+
+    return errors
 
 
 # ============================================================
@@ -96,7 +174,10 @@ def main() -> None:
 
     set_seed(SEED)
 
-    MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    MODELS_DIR.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
 
     # --------------------------------------------------------
     # Device
@@ -119,63 +200,61 @@ def main() -> None:
     # Load sequences
     # --------------------------------------------------------
 
-    if not TRAIN_SEQUENCES_PATH.exists():
-        raise FileNotFoundError(
-            f"Training sequences not found:\n{TRAIN_SEQUENCES_PATH}"
-        )
+    print("\n[1/7] Loading sequences...")
 
-    if not VAL_BASELINE_PATH.exists():
-        raise FileNotFoundError(
-            f"Validation baseline sequences not found:\n{VAL_BASELINE_PATH}"
-        )
+    train_sequences = load_sequences(
+        TRAIN_SEQUENCES_PATH,
+        "TRAIN",
+    )
 
-    print("\nLoading sequences...")
+    val_sequences = load_sequences(
+        VAL_BASELINE_PATH,
+        "VALIDATION baseline",
+    )
 
-    train_sequences = np.load(TRAIN_SEQUENCES_PATH)
-    val_sequences = np.load(VAL_BASELINE_PATH)
+    calibration_sequences = load_sequences(
+        CALIBRATION_BASELINE_PATH,
+        "CALIBRATION baseline",
+    )
 
     print(f"Train sequences: {train_sequences.shape}")
-    print(f"Val baseline sequences: {val_sequences.shape}")
+    print(f"Validation baseline sequences: {val_sequences.shape}")
+    print(
+        "Calibration baseline sequences: "
+        f"{calibration_sequences.shape}"
+    )
 
     # --------------------------------------------------------
-    # Convert to float32
+    # Validate dimensions
     # --------------------------------------------------------
 
-    train_sequences = train_sequences.astype(np.float32)
-    val_sequences = val_sequences.astype(np.float32)
+    print("\n[2/7] Validating sequence dimensions...")
 
-    # --------------------------------------------------------
-    # Basic validation
-    # --------------------------------------------------------
+    validate_sequence_shapes(
+        train_sequences,
+        val_sequences,
+        calibration_sequences,
+    )
 
-    if train_sequences.ndim != 3:
-        raise ValueError(
-            f"Expected train sequences with 3 dimensions, "
-            f"got {train_sequences.ndim}"
-        )
-
-    if val_sequences.ndim != 3:
-        raise ValueError(
-            f"Expected validation sequences with 3 dimensions, "
-            f"got {val_sequences.ndim}"
-        )
-
-    if train_sequences.shape[1:] != val_sequences.shape[1:]:
-        raise ValueError(
-            "Train and validation sequence shapes do not match:\n"
-            f"Train: {train_sequences.shape}\n"
-            f"Validation: {val_sequences.shape}"
-        )
+    print("All sequence dimensions are compatible.")
 
     # --------------------------------------------------------
     # DataLoaders
     # --------------------------------------------------------
 
+    print("\n[3/7] Creating DataLoaders...")
+
     train_tensor = torch.from_numpy(train_sequences)
     val_tensor = torch.from_numpy(val_sequences)
+    calibration_tensor = torch.from_numpy(
+        calibration_sequences
+    )
 
     train_dataset = TensorDataset(train_tensor)
     val_dataset = TensorDataset(val_tensor)
+    calibration_dataset = TensorDataset(
+        calibration_tensor
+    )
 
     train_loader = DataLoader(
         train_dataset,
@@ -187,6 +266,14 @@ def main() -> None:
 
     val_loader = DataLoader(
         val_dataset,
+        batch_size=BATCH_SIZE,
+        shuffle=False,
+        num_workers=0,
+        pin_memory=torch.cuda.is_available(),
+    )
+
+    calibration_loader = DataLoader(
+        calibration_dataset,
         batch_size=BATCH_SIZE,
         shuffle=False,
         num_workers=0,
@@ -234,17 +321,18 @@ def main() -> None:
     )
 
     # --------------------------------------------------------
-    # Training
+    # Training with validation-based early stopping
     # --------------------------------------------------------
+
+    print("\n[4/7] Starting training...")
+    print("Validation is used for early stopping only.")
+    print("-" * 70)
 
     history = []
 
     best_val_loss = float("inf")
     best_epoch = 0
     patience_counter = 0
-
-    print("\nStarting training...")
-    print("-" * 70)
 
     for epoch in range(1, EPOCHS + 1):
 
@@ -267,7 +355,7 @@ def main() -> None:
 
             loss = criterion(
                 reconstruction,
-                batch
+                batch,
             )
 
             loss.backward()
@@ -278,6 +366,11 @@ def main() -> None:
 
             train_loss_sum += loss.item() * batch_size
             train_samples += batch_size
+
+        if train_samples == 0:
+            raise RuntimeError(
+                "No training samples were processed."
+            )
 
         train_loss = train_loss_sum / train_samples
 
@@ -300,7 +393,7 @@ def main() -> None:
 
                 loss = criterion(
                     reconstruction,
-                    batch
+                    batch,
                 )
 
                 batch_size = batch.size(0)
@@ -308,19 +401,22 @@ def main() -> None:
                 val_loss_sum += loss.item() * batch_size
                 val_samples += batch_size
 
+        if val_samples == 0:
+            raise RuntimeError(
+                "No validation samples were processed."
+            )
+
         val_loss = val_loss_sum / val_samples
 
         # ====================================================
         # Save history
         # ====================================================
 
-        history.append(
-            {
-                "epoch": epoch,
-                "train_loss": train_loss,
-                "val_loss": val_loss,
-            }
-        )
+        history.append({
+            "epoch": epoch,
+            "train_loss": train_loss,
+            "val_loss": val_loss,
+        })
 
         print(
             f"Epoch {epoch:02d}/{EPOCHS} | "
@@ -379,7 +475,12 @@ def main() -> None:
     # Reload best model
     # --------------------------------------------------------
 
-    print("\nLoading best model...")
+    print("\n[5/7] Loading best model...")
+
+    if not MODEL_PATH.exists():
+        raise RuntimeError(
+            "Best model checkpoint was not created."
+        )
 
     checkpoint = torch.load(
         MODEL_PATH,
@@ -393,46 +494,56 @@ def main() -> None:
     model.eval()
 
     # --------------------------------------------------------
-    # Validation reconstruction errors
+    # Calibration reconstruction errors
     # --------------------------------------------------------
 
-    print("\nCalculating validation reconstruction errors...")
+    print(
+        "\n[6/7] Calculating CALIBRATION reconstruction errors..."
+    )
 
-    val_errors = calculate_reconstruction_errors(
+    calibration_errors = calculate_reconstruction_errors(
         model=model,
-        data_loader=val_loader,
+        data_loader=calibration_loader,
         device=device,
     )
 
     # --------------------------------------------------------
-    # Anomaly threshold
-    # --------------------------------------------------------
-    #
-    # We use a high percentile of NORMAL validation baseline
-    # reconstruction errors.
-    #
-    # This is intentionally based only on baseline validation
-    # sequences.
+    # Calculate threshold from CALIBRATION only
     # --------------------------------------------------------
 
     threshold = float(
         np.percentile(
-            val_errors,
-            99
+            calibration_errors,
+            THRESHOLD_PERCENTILE,
         )
     )
 
     threshold_statistics = {
         "threshold": threshold,
-        "method": "validation_baseline_99th_percentile",
-        "num_validation_sequences": int(len(val_errors)),
-        "mean_error": float(np.mean(val_errors)),
-        "std_error": float(np.std(val_errors)),
-        "min_error": float(np.min(val_errors)),
-        "median_error": float(np.median(val_errors)),
-        "max_error": float(np.max(val_errors)),
+        "method": "calibration_baseline_99th_percentile",
+        "percentile": THRESHOLD_PERCENTILE,
+        "calibration_split": "calibration_baseline_sequences.npy",
+        "num_calibration_sequences": int(
+            len(calibration_errors)
+        ),
+        "mean_error": float(
+            np.mean(calibration_errors)
+        ),
+        "std_error": float(
+            np.std(calibration_errors)
+        ),
+        "min_error": float(
+            np.min(calibration_errors)
+        ),
+        "median_error": float(
+            np.median(calibration_errors)
+        ),
+        "max_error": float(
+            np.max(calibration_errors)
+        ),
         "best_epoch": int(best_epoch),
         "best_val_loss": float(best_val_loss),
+        "threshold_independent_of_early_stopping": True,
     }
 
     with open(
@@ -451,6 +562,8 @@ def main() -> None:
     # Final summary
     # --------------------------------------------------------
 
+    print("\n[7/7] Training summary")
+
     print("\n" + "=" * 70)
     print("Training completed")
     print("=" * 70)
@@ -458,17 +571,22 @@ def main() -> None:
     print(f"Best epoch       : {best_epoch}")
     print(f"Best val loss    : {best_val_loss:.6f}")
 
-    print("\nValidation baseline reconstruction errors:")
-    print(f"Mean   : {np.mean(val_errors):.6f}")
-    print(f"Std    : {np.std(val_errors):.6f}")
-    print(f"Median : {np.median(val_errors):.6f}")
+    print("\nCalibration baseline reconstruction errors:")
+    print(f"Mean   : {np.mean(calibration_errors):.6f}")
+    print(f"Std    : {np.std(calibration_errors):.6f}")
+    print(f"Median : {np.median(calibration_errors):.6f}")
     print(f"99th % : {threshold:.6f}")
-    print(f"Max    : {np.max(val_errors):.6f}")
+    print(f"Max    : {np.max(calibration_errors):.6f}")
+
+    print("\nThreshold source:")
+    print("CALIBRATION baseline sequences only.")
 
     print("\nSaved files:")
     print(f"Model    : {MODEL_PATH}")
     print(f"History  : {HISTORY_PATH}")
     print(f"Threshold: {THRESHOLD_PATH}")
+
+    print("=" * 70)
 
 
 if __name__ == "__main__":
