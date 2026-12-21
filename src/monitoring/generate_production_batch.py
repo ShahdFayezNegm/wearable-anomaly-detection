@@ -1,3 +1,4 @@
+
 from pathlib import Path
 
 import numpy as np
@@ -14,9 +15,7 @@ DATA_DIR = PROJECT_ROOT / "data" / "processed"
 
 SOURCE_FILE = DATA_DIR / "train_features.csv"
 
-OUTPUT_FILE = (
-    DATA_DIR / "production_batch.csv"
-)
+OUTPUT_FILE = DATA_DIR / "production_batch.csv"
 
 
 # ============================================================
@@ -69,16 +68,41 @@ def main() -> None:
         "is_baseline",
     }
 
-    missing = (
-        required_columns
-        - set(df.columns)
-    )
+    missing = required_columns - set(df.columns)
 
     if missing:
         raise ValueError(
-            "Missing required columns: "
-            f"{sorted(missing)}"
+            f"Missing required columns: {sorted(missing)}"
         )
+
+    if df.empty:
+        raise RuntimeError("Training feature file is empty.")
+
+    if df["participant_id"].isna().any():
+        raise ValueError(
+            "Training data contains missing participant IDs."
+        )
+
+    # --------------------------------------------------------
+    # Verify source is the Train split
+    # --------------------------------------------------------
+
+    train_participants = set(
+        df["participant_id"].astype(str).unique()
+    )
+
+    if not train_participants:
+        raise RuntimeError(
+            "No training participants found."
+        )
+
+    print(
+        f"\nVerified source: {SOURCE_FILE.name}"
+    )
+
+    print(
+        f"Train participants: {len(train_participants)}"
+    )
 
     # --------------------------------------------------------
     # Select baseline rows
@@ -103,34 +127,59 @@ def main() -> None:
         "session_type",
     ]
 
-    groups = (
-        baseline_df[
-            group_columns
-        ]
+    available_groups = (
+        baseline_df[group_columns]
         .drop_duplicates()
-        .sample(
-            n=min(
-                NUMBER_OF_GROUPS,
-                len(
-                    baseline_df.groupby(
-                        group_columns
-                    )
-                ),
-            ),
-            random_state=RANDOM_STATE,
-        )
+    )
+
+    selected_groups = available_groups.sample(
+        n=min(NUMBER_OF_GROUPS, len(available_groups)),
+        random_state=RANDOM_STATE,
     )
 
     production = baseline_df.merge(
-        groups,
+        selected_groups,
         on=group_columns,
         how="inner",
+        validate="many_to_one",
     )
 
     if production.empty:
         raise RuntimeError(
             "No production rows were selected."
         )
+
+    selected_participants = set(
+        production["participant_id"].astype(str).unique()
+    )
+
+    # --------------------------------------------------------
+    # Verify no participant outside Train was selected
+    # --------------------------------------------------------
+
+    unexpected_participants = (
+        selected_participants - train_participants
+    )
+
+    if unexpected_participants:
+        raise RuntimeError(
+            "Data leakage detected: selected participants "
+            "are not part of the Train split: "
+            f"{sorted(unexpected_participants)}"
+        )
+
+    print(
+        f"\nSelected groups: {len(selected_groups)}"
+    )
+
+    print(
+        f"Selected Train participants: "
+        f"{len(selected_participants)}"
+    )
+
+    print(
+        f"Production rows: {len(production):,}"
+    )
 
     # --------------------------------------------------------
     # Apply synthetic distribution shift
@@ -151,40 +200,21 @@ def main() -> None:
             "No ACC features found."
         )
 
-    rng = np.random.default_rng(
-        RANDOM_STATE
-    )
+    rng = np.random.default_rng(RANDOM_STATE)
 
     print(
-        f"\nSelected groups     : "
-        f"{len(groups)}"
-    )
-
-    print(
-        f"Production rows     : "
-        f"{len(production):,}"
-    )
-
-    print(
-        f"Shifted ACC features: "
-        f"{len(acc_features)}"
+        f"Shifted ACC features: {len(acc_features)}"
     )
 
     for feature in acc_features:
 
-        feature_std = production[
-            feature
-        ].std()
+        feature_std = production[feature].std()
 
-        if not np.isfinite(feature_std):
+        if not np.isfinite(feature_std) or feature_std == 0:
             continue
 
-        shift = (
-            ACC_SHIFT_STD_MULTIPLIER
-            * feature_std
-        )
+        shift = ACC_SHIFT_STD_MULTIPLIER * feature_std
 
-        # Small deterministic random component
         noise = rng.normal(
             loc=shift,
             scale=0.05 * feature_std,
@@ -192,12 +222,11 @@ def main() -> None:
         )
 
         production[feature] = (
-            production[feature]
-            + noise
+            production[feature] + noise
         )
 
     # --------------------------------------------------------
-    # Sort exactly like normal feature data
+    # Sort
     # --------------------------------------------------------
 
     production = (
@@ -217,13 +246,18 @@ def main() -> None:
     # Save
     # --------------------------------------------------------
 
+    OUTPUT_FILE.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
     production.to_csv(
         OUTPUT_FILE,
         index=False,
     )
 
     print(
-        f"\nSaved production batch to:"
+        f"\nSaved simulated production batch:"
         f"\n{OUTPUT_FILE}"
     )
 
@@ -235,10 +269,20 @@ def main() -> None:
         f"Columns: {len(production.columns)}"
     )
 
+    print("\nSelected participant IDs:")
+
+    for participant in sorted(selected_participants):
+        print(f"  - {participant}")
+
     print("\nShifted features:")
 
     for feature in acc_features:
         print(f"  - {feature}")
+
+    print(
+        "\nWARNING: This is synthetic data generated "
+        "from the Train split. It is not real production data."
+    )
 
     print("=" * 70)
 
