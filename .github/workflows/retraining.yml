@@ -155,16 +155,24 @@ jobs:
       # 8. Validate pipeline artifacts
       # ======================================================
 
+     
       - name: Validate pipeline artifacts
         shell: bash
         run: |
           required=(
             "data/processed/train_features.csv"
             "data/processed/val_features.csv"
+            "data/processed/calibration_features.csv"
+            "data/processed/promotion_holdout_features.csv"
+            "data/processed/test_features.csv"
             "models/preprocessor.pkl"
             "models/train_sequences.npy"
             "models/val_baseline_sequences.npy"
             "models/val_eval_sequences.npy"
+            "models/calibration_baseline_sequences.npy"
+            "models/promotion_holdout_baseline_sequences.npy"
+            "models/promotion_holdout_eval_sequences.npy"
+            "models/promotion_holdout_eval_metadata.csv"
             "models/lstm_autoencoder.pt"
             "models/threshold.json"
           )
@@ -176,7 +184,8 @@ jobs:
             fi
           done
 
-          echo "All pipeline artifacts were generated successfully."
+          echo "All five participant splits and model artifacts were generated successfully."
+
 
       # ======================================================
       # 9. Validation-only anomaly detection
