@@ -18,20 +18,42 @@ MODEL_DIR = PROJECT_ROOT / "models"
 
 TRAIN_FILE = DATA_DIR / "train_features.csv"
 VAL_FILE = DATA_DIR / "val_features.csv"
+CALIBRATION_FILE = DATA_DIR / "calibration_features.csv"
+PROMOTION_HOLDOUT_FILE = DATA_DIR / "promotion_holdout_features.csv"
 TEST_FILE = DATA_DIR / "test_features.csv"
 
 PREPROCESSOR_FILE = MODEL_DIR / "preprocessor.pkl"
 
 TRAIN_SEQUENCES_FILE = MODEL_DIR / "train_sequences.npy"
+
 VAL_BASELINE_SEQUENCES_FILE = (
     MODEL_DIR / "val_baseline_sequences.npy"
 )
+
+CALIBRATION_BASELINE_SEQUENCES_FILE = (
+    MODEL_DIR / "calibration_baseline_sequences.npy"
+)
+
+PROMOTION_HOLDOUT_BASELINE_SEQUENCES_FILE = (
+    MODEL_DIR / "promotion_holdout_baseline_sequences.npy"
+)
+
+PROMOTION_HOLDOUT_EVAL_SEQUENCES_FILE = (
+    MODEL_DIR / "promotion_holdout_eval_sequences.npy"
+)
+
+PROMOTION_HOLDOUT_EVAL_METADATA_FILE = (
+    MODEL_DIR / "promotion_holdout_eval_metadata.csv"
+)
+
 VAL_EVAL_SEQUENCES_FILE = (
     MODEL_DIR / "val_eval_sequences.npy"
 )
+
 TEST_BASELINE_SEQUENCES_FILE = (
     MODEL_DIR / "test_baseline_sequences.npy"
 )
+
 TEST_EVAL_SEQUENCES_FILE = (
     MODEL_DIR / "test_eval_sequences.npy"
 )
@@ -43,9 +65,7 @@ TEST_EVAL_SEQUENCES_FILE = (
 
 SEQUENCE_LENGTH = 12
 
-EXPECTED_WINDOW_INTERVAL = pd.Timedelta(
-    seconds=10
-)
+EXPECTED_WINDOW_INTERVAL = pd.Timedelta(seconds=10)
 
 EXCLUDE_COLUMNS = {
     "timestamp",
@@ -71,19 +91,12 @@ METADATA_COLUMNS = [
 # ============================================================
 
 def load_split(path: Path) -> pd.DataFrame:
-    """
-    Load one labeled feature split.
-    """
+    """Load one labeled feature split."""
 
     if not path.exists():
-        raise FileNotFoundError(
-            f"File not found: {path}"
-        )
+        raise FileNotFoundError(f"File not found: {path}")
 
-    df = pd.read_csv(
-        path,
-        parse_dates=["timestamp"],
-    )
+    df = pd.read_csv(path, parse_dates=["timestamp"])
 
     required_columns = {
         "timestamp",
@@ -94,48 +107,82 @@ def load_split(path: Path) -> pd.DataFrame:
         "is_baseline",
     }
 
-    missing_columns = (
-        required_columns - set(df.columns)
-    )
+    missing_columns = required_columns - set(df.columns)
 
     if missing_columns:
         raise ValueError(
-            "Missing required columns: "
+            f"Missing required columns in {path.name}: "
             f"{sorted(missing_columns)}"
+        )
+
+    if df.empty:
+        raise ValueError(f"Split is empty: {path}")
+
+    if df["participant_id"].isna().any():
+        raise ValueError(
+            f"Missing participant_id values in {path.name}."
+        )
+
+    if df["timestamp"].isna().any():
+        raise ValueError(
+            f"Invalid or missing timestamps in {path.name}."
         )
 
     return df
 
 
 # ============================================================
-# Feature selection
+# Feature selection and schema validation
 # ============================================================
 
-def get_feature_columns(
-    df: pd.DataFrame,
-) -> list[str]:
-    """
-    Select numerical model features only.
-    """
+def get_feature_columns(df: pd.DataFrame) -> list[str]:
+    """Select numerical model features only."""
 
-    feature_columns = []
-
-    for column in df.columns:
-
-        if column in EXCLUDE_COLUMNS:
-            continue
-
-        if pd.api.types.is_numeric_dtype(
-            df[column]
-        ):
-            feature_columns.append(column)
+    feature_columns = [
+        column
+        for column in df.columns
+        if (
+            column not in EXCLUDE_COLUMNS
+            and pd.api.types.is_numeric_dtype(df[column])
+        )
+    ]
 
     if not feature_columns:
-        raise ValueError(
-            "No numerical feature columns found."
-        )
+        raise ValueError("No numerical feature columns found.")
 
     return feature_columns
+
+
+def validate_feature_schema(
+    splits: dict[str, pd.DataFrame],
+    feature_columns: list[str],
+) -> None:
+    """Ensure every split contains the same model features."""
+
+    for split_name, df in splits.items():
+
+        missing = [
+            column
+            for column in feature_columns
+            if column not in df.columns
+        ]
+
+        if missing:
+            raise ValueError(
+                f"{split_name} is missing model features: {missing}"
+            )
+
+        non_numeric = [
+            column
+            for column in feature_columns
+            if not pd.api.types.is_numeric_dtype(df[column])
+        ]
+
+        if non_numeric:
+            raise ValueError(
+                f"{split_name} has non-numeric model features: "
+                f"{non_numeric}"
+            )
 
 
 # ============================================================
@@ -146,37 +193,55 @@ def validate_participant_split(
     train_df: pd.DataFrame,
     val_df: pd.DataFrame,
     test_df: pd.DataFrame,
+    calibration_df: pd.DataFrame | None = None,
+    promotion_holdout_df: pd.DataFrame | None = None,
 ) -> None:
     """
-    Ensure that no participant appears in more than one split.
+    Ensure no participant appears in more than one split.
+
+    The first three arguments preserve compatibility with
+    existing calls and tests.
     """
 
-    train_ids = set(
-        train_df["participant_id"]
-    )
+    splits = {
+        "TRAIN": train_df,
+        "VALIDATION": val_df,
+        "TEST": test_df,
+    }
 
-    val_ids = set(
-        val_df["participant_id"]
-    )
+    if calibration_df is not None:
+        splits["CALIBRATION"] = calibration_df
 
-    test_ids = set(
-        test_df["participant_id"]
-    )
+    if promotion_holdout_df is not None:
+        splits["PROMOTION_HOLDOUT"] = promotion_holdout_df
 
-    if train_ids & val_ids:
-        raise RuntimeError(
-            "Participant leakage between TRAIN and VALIDATION."
-        )
+    participant_sets = {
+        name: set(df["participant_id"].dropna().unique())
+        for name, df in splits.items()
+    }
 
-    if train_ids & test_ids:
-        raise RuntimeError(
-            "Participant leakage between TRAIN and TEST."
-        )
+    for name, participant_ids in participant_sets.items():
+        if not participant_ids:
+            raise RuntimeError(
+                f"{name} contains no participants."
+            )
 
-    if val_ids & test_ids:
-        raise RuntimeError(
-            "Participant leakage between VALIDATION and TEST."
-        )
+    names = list(participant_sets)
+
+    for index, first_name in enumerate(names):
+        for second_name in names[index + 1:]:
+
+            overlap = (
+                participant_sets[first_name]
+                & participant_sets[second_name]
+            )
+
+            if overlap:
+                raise RuntimeError(
+                    "Participant leakage between "
+                    f"{first_name} and {second_name}: "
+                    f"{sorted(overlap)}"
+                )
 
 
 # ============================================================
@@ -187,23 +252,16 @@ def fit_train_medians(
     train_df: pd.DataFrame,
     feature_columns: list[str],
 ) -> pd.Series:
-    """
-    Learn imputation values from TRAIN only.
-    """
+    """Learn imputation values from TRAIN only."""
 
     medians = (
         train_df[feature_columns]
-        .replace(
-            [np.inf, -np.inf],
-            np.nan,
-        )
+        .replace([np.inf, -np.inf], np.nan)
         .median()
     )
 
     if medians.isna().any():
-        invalid_features = medians[
-            medians.isna()
-        ].index.tolist()
+        invalid_features = medians[medians.isna()].index.tolist()
 
         raise ValueError(
             "Cannot calculate TRAIN medians for: "
@@ -218,18 +276,13 @@ def apply_imputation(
     feature_columns: list[str],
     medians: pd.Series,
 ) -> pd.DataFrame:
-    """
-    Apply train-derived median imputation.
-    """
+    """Apply train-derived median imputation."""
 
     df = df.copy()
 
     df[feature_columns] = (
         df[feature_columns]
-        .replace(
-            [np.inf, -np.inf],
-            np.nan,
-        )
+        .replace([np.inf, -np.inf], np.nan)
         .fillna(medians)
     )
 
@@ -245,6 +298,13 @@ def apply_imputation(
             "Missing values remain after imputation."
         )
 
+    if not np.isfinite(
+        df[feature_columns].to_numpy(dtype=np.float64)
+    ).all():
+        raise ValueError(
+            "Non-finite values remain after imputation."
+        )
+
     return df
 
 
@@ -256,12 +316,10 @@ def fit_scaler(
     train_df: pd.DataFrame,
     feature_columns: list[str],
 ) -> StandardScaler:
-    """
-    Fit StandardScaler using TRAIN BASELINE WINDOWS only.
-    """
+    """Fit StandardScaler using TRAIN BASELINE windows only."""
 
     baseline_df = train_df[
-        train_df["is_baseline"] == True
+        train_df["is_baseline"].astype(bool)
     ].copy()
 
     if baseline_df.empty:
@@ -272,9 +330,7 @@ def fit_scaler(
     scaler = StandardScaler()
 
     scaler.fit(
-        baseline_df[
-            feature_columns
-        ].to_numpy()
+        baseline_df[feature_columns].to_numpy()
     )
 
     return scaler
@@ -285,17 +341,20 @@ def apply_scaler(
     feature_columns: list[str],
     scaler: StandardScaler,
 ) -> pd.DataFrame:
-    """
-    Apply scaler fitted on TRAIN baseline.
-    """
+    """Apply scaler fitted on TRAIN baseline."""
 
     df = df.copy()
 
-    df[feature_columns] = (
-        scaler.transform(
-            df[feature_columns].to_numpy()
-        )
+    df[feature_columns] = scaler.transform(
+        df[feature_columns].to_numpy()
     )
+
+    if not np.isfinite(
+        df[feature_columns].to_numpy(dtype=np.float64)
+    ).all():
+        raise ValueError(
+            "Non-finite values found after scaling."
+        )
 
     return df
 
@@ -309,39 +368,23 @@ def append_segment_sequences(
     sequence_length: int,
     sequences: list,
 ) -> None:
-    """
-    Append sliding-window sequences from one continuous segment.
-    """
+    """Append sliding-window sequences from one continuous segment."""
 
     if len(values) < sequence_length:
         return
 
-    for start in range(
-        len(values) - sequence_length + 1
-    ):
-
+    for start in range(len(values) - sequence_length + 1):
         end = start + sequence_length
-
-        sequences.append(
-            values[start:end]
-        )
+        sequences.append(values[start:end])
 
 
-def stack_sequences(
-    sequences: list,
-) -> np.ndarray:
-    """
-    Stack collected sequences into a float32 array.
-    """
+def stack_sequences(sequences: list) -> np.ndarray:
+    """Stack collected sequences into a float32 array."""
 
     if not sequences:
-        raise RuntimeError(
-            "No sequences were created."
-        )
+        raise RuntimeError("No sequences were created.")
 
-    return np.stack(
-        sequences
-    ).astype(np.float32)
+    return np.stack(sequences).astype(np.float32)
 
 
 # ============================================================
@@ -356,13 +399,8 @@ def build_sequences(
     """
     Build temporal sequences.
 
-    Sequences never cross:
-        - participant boundaries
-        - subject boundaries
-        - session boundaries
-        - timestamp gaps
-
-    Expected interval between consecutive windows: 10 seconds.
+    Sequences never cross participant, subject, session,
+    or timestamp-gap boundaries.
     """
 
     if sequence_length <= 0:
@@ -373,29 +411,20 @@ def build_sequences(
     sequences = []
 
     grouped = df.groupby(
-        [
-            "participant_id",
-            "subject_id",
-            "session_type",
-        ],
+        ["participant_id", "subject_id", "session_type"],
         sort=False,
     )
 
     for _, group in grouped:
 
         group = (
-            group
-            .sort_values("timestamp")
+            group.sort_values("timestamp")
             .reset_index(drop=True)
         )
 
-        timestamps = pd.to_datetime(
-            group["timestamp"]
-        )
+        timestamps = pd.to_datetime(group["timestamp"])
 
-        values = group[
-            feature_columns
-        ].to_numpy(
+        values = group[feature_columns].to_numpy(
             dtype=np.float32
         )
 
@@ -404,25 +433,17 @@ def build_sequences(
 
         segment_start = 0
 
-        for index in range(
-            1,
-            len(group),
-        ):
+        for index in range(1, len(group)):
 
             time_difference = (
                 timestamps.iloc[index]
                 - timestamps.iloc[index - 1]
             )
 
-            if (
-                time_difference
-                != EXPECTED_WINDOW_INTERVAL
-            ):
+            if time_difference != EXPECTED_WINDOW_INTERVAL:
 
                 append_segment_sequences(
-                    values[
-                        segment_start:index
-                    ],
+                    values[segment_start:index],
                     sequence_length,
                     sequences,
                 )
@@ -435,9 +456,7 @@ def build_sequences(
             sequences,
         )
 
-    return stack_sequences(
-        sequences
-    )
+    return stack_sequences(sequences)
 
 
 # ============================================================
@@ -449,17 +468,9 @@ def build_sequence_metadata(
     sequence_length: int,
 ) -> pd.DataFrame:
     """
-    Build metadata corresponding exactly to build_sequences().
+    Build metadata aligned exactly with build_sequences().
 
-    Each metadata row represents the END of one sequence.
-
-    The function follows the same:
-        - group ordering
-        - chronological sorting
-        - timestamp-gap segmentation
-        - sliding-window construction
-
-    Therefore, metadata row i corresponds to sequence i.
+    Each row represents the final window of one sequence.
     """
 
     if sequence_length <= 0:
@@ -475,101 +486,70 @@ def build_sequence_metadata(
 
     if missing_columns:
         raise ValueError(
-            "Missing metadata columns: "
-            f"{missing_columns}"
+            f"Missing metadata columns: {missing_columns}"
         )
 
     metadata_rows = []
 
     grouped = df.groupby(
-        [
-            "participant_id",
-            "subject_id",
-            "session_type",
-        ],
+        ["participant_id", "subject_id", "session_type"],
         sort=False,
     )
 
     for _, group in grouped:
 
         group = (
-            group
-            .sort_values("timestamp")
+            group.sort_values("timestamp")
             .reset_index(drop=True)
         )
 
-        timestamps = pd.to_datetime(
-            group["timestamp"]
-        )
+        timestamps = pd.to_datetime(group["timestamp"])
 
         if len(group) < sequence_length:
             continue
 
         segment_start = 0
 
-        for index in range(
-            1,
-            len(group),
-        ):
+        for index in range(1, len(group)):
 
             time_difference = (
                 timestamps.iloc[index]
                 - timestamps.iloc[index - 1]
             )
 
-            if (
-                time_difference
-                != EXPECTED_WINDOW_INTERVAL
-            ):
+            if time_difference != EXPECTED_WINDOW_INTERVAL:
 
                 segment_end = index
 
-                if (
-                    segment_end - segment_start
-                    >= sequence_length
+                for end_idx in range(
+                    segment_start + sequence_length - 1,
+                    segment_end,
                 ):
+                    row = group.iloc[end_idx]
 
-                    for end_idx in range(
-                        segment_start + sequence_length - 1,
-                        segment_end,
-                    ):
-
-                        row = group.iloc[end_idx]
-
-                        metadata_rows.append(
-                            {
-                                column: row[column]
-                                for column in METADATA_COLUMNS
-                            }
-                        )
+                    metadata_rows.append({
+                        column: row[column]
+                        for column in METADATA_COLUMNS
+                    })
 
                 segment_start = index
 
-        # Process the final continuous segment.
         segment_end = len(group)
 
-        if (
-            segment_end - segment_start
-            >= sequence_length
+        for end_idx in range(
+            segment_start + sequence_length - 1,
+            segment_end,
         ):
+            row = group.iloc[end_idx]
 
-            for end_idx in range(
-                segment_start + sequence_length - 1,
-                segment_end,
-            ):
-
-                row = group.iloc[end_idx]
-
-                metadata_rows.append(
-                    {
-                        column: row[column]
-                        for column in METADATA_COLUMNS
-                    }
-                )
+            metadata_rows.append({
+                column: row[column]
+                for column in METADATA_COLUMNS
+            })
 
     if not metadata_rows:
         raise RuntimeError(
-            "No sequences were created."
+            "No sequence metadata rows were created."
         )
 
     return pd.DataFrame(
@@ -590,13 +570,11 @@ def build_baseline_sequences(
     """
     Build baseline-only sequences.
 
-    A sequence must never cross:
+    A sequence never crosses:
         - non-baseline windows
         - protocol-stage boundaries
         - timestamp gaps
         - participant/session boundaries
-
-    Original temporal order is preserved.
     """
 
     if sequence_length <= 0:
@@ -607,25 +585,18 @@ def build_baseline_sequences(
     sequences = []
 
     grouped = df.groupby(
-        [
-            "participant_id",
-            "subject_id",
-            "session_type",
-        ],
+        ["participant_id", "subject_id", "session_type"],
         sort=False,
     )
 
     for _, group in grouped:
 
         group = (
-            group
-            .sort_values("timestamp")
+            group.sort_values("timestamp")
             .reset_index(drop=True)
         )
 
-        timestamps = pd.to_datetime(
-            group["timestamp"]
-        )
+        timestamps = pd.to_datetime(group["timestamp"])
 
         baseline_flags = (
             group["is_baseline"]
@@ -641,26 +612,19 @@ def build_baseline_sequences(
             .to_numpy()
         )
 
-        values = group[
-            feature_columns
-        ].to_numpy(
+        values = group[feature_columns].to_numpy(
             dtype=np.float32
         )
 
         segment_start = None
 
-        for index in range(
-            len(group)
-        ):
+        for index in range(len(group)):
 
             if not baseline_flags[index]:
 
                 if segment_start is not None:
-
                     append_segment_sequences(
-                        values[
-                            segment_start:index
-                        ],
+                        values[segment_start:index],
                         sequence_length,
                         sequences,
                     )
@@ -670,7 +634,6 @@ def build_baseline_sequences(
                 continue
 
             if segment_start is None:
-
                 segment_start = index
                 continue
 
@@ -680,20 +643,15 @@ def build_baseline_sequences(
             )
 
             stage_changed = (
-                stages[index]
-                != stages[index - 1]
+                stages[index] != stages[index - 1]
             )
 
             if (
-                time_difference
-                != EXPECTED_WINDOW_INTERVAL
+                time_difference != EXPECTED_WINDOW_INTERVAL
                 or stage_changed
             ):
-
                 append_segment_sequences(
-                    values[
-                        segment_start:index
-                    ],
+                    values[segment_start:index],
                     sequence_length,
                     sequences,
                 )
@@ -701,16 +659,13 @@ def build_baseline_sequences(
                 segment_start = index
 
         if segment_start is not None:
-
             append_segment_sequences(
                 values[segment_start:],
                 sequence_length,
                 sequences,
             )
 
-    return stack_sequences(
-        sequences
-    )
+    return stack_sequences(sequences)
 
 
 # ============================================================
@@ -720,150 +675,118 @@ def build_baseline_sequences(
 def main() -> None:
 
     print("=" * 70)
-    print("Preparing LSTM sequences")
+    print("Preparing LSTM sequences - Five-Way Participant Split")
     print("=" * 70)
 
-    MODEL_DIR.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
+    MODEL_DIR.mkdir(parents=True, exist_ok=True)
 
     # --------------------------------------------------------
-    # 1. Load datasets
+    # 1. Load all five datasets
     # --------------------------------------------------------
 
-    print(
-        "\n[1/8] Loading labeled datasets..."
-    )
+    print("\n[1/9] Loading five feature splits...")
 
-    train_df = load_split(
-        TRAIN_FILE
-    )
+    train_df = load_split(TRAIN_FILE)
+    val_df = load_split(VAL_FILE)
+    calibration_df = load_split(CALIBRATION_FILE)
+    promotion_holdout_df = load_split(PROMOTION_HOLDOUT_FILE)
+    test_df = load_split(TEST_FILE)
 
-    val_df = load_split(
-        VAL_FILE
-    )
+    splits = {
+        "TRAIN": train_df,
+        "VALIDATION": val_df,
+        "CALIBRATION": calibration_df,
+        "PROMOTION_HOLDOUT": promotion_holdout_df,
+        "TEST": test_df,
+    }
 
-    test_df = load_split(
-        TEST_FILE
-    )
-
-    print(
-        f"Train rows: {len(train_df):,}"
-    )
-
-    print(
-        f"Validation rows: {len(val_df):,}"
-    )
-
-    print(
-        f"Test rows: {len(test_df):,}"
-    )
+    for name, df in splits.items():
+        print(
+            f"{name} rows: {len(df):,} | "
+            f"participants: "
+            f"{df['participant_id'].nunique()}"
+        )
 
     # --------------------------------------------------------
-    # 2. Validate participant split
+    # 2. Validate participant separation
     # --------------------------------------------------------
 
-    print(
-        "\n[2/8] Checking participant leakage..."
-    )
+    print("\n[2/9] Checking participant leakage...")
 
     validate_participant_split(
-        train_df,
-        val_df,
-        test_df,
+        train_df=train_df,
+        val_df=val_df,
+        test_df=test_df,
+        calibration_df=calibration_df,
+        promotion_holdout_df=promotion_holdout_df,
     )
 
-    print(
-        "No participant leakage detected."
-    )
+    print("No participant leakage detected.")
 
     # --------------------------------------------------------
-    # 3. Feature selection
+    # 3. Feature selection and schema validation
     # --------------------------------------------------------
 
-    print(
-        "\n[3/8] Selecting numerical features..."
+    print("\n[3/9] Selecting and validating numerical features...")
+
+    feature_columns = get_feature_columns(train_df)
+
+    validate_feature_schema(
+        splits,
+        feature_columns,
     )
 
-    feature_columns = get_feature_columns(
-        train_df
-    )
-
-    print(
-        f"Number of features: "
-        f"{len(feature_columns)}"
-    )
+    print(f"Number of features: {len(feature_columns)}")
 
     # --------------------------------------------------------
-    # 4. Fit imputation on TRAIN
+    # 4. Fit imputation on TRAIN only
     # --------------------------------------------------------
 
-    print(
-        "\n[4/8] Fitting imputation on TRAIN..."
-    )
+    print("\n[4/9] Fitting imputation on TRAIN only...")
 
     train_medians = fit_train_medians(
         train_df,
         feature_columns,
     )
 
-    train_df = apply_imputation(
-        train_df,
-        feature_columns,
-        train_medians,
-    )
+    processed_splits = {}
 
-    val_df = apply_imputation(
-        val_df,
-        feature_columns,
-        train_medians,
-    )
-
-    test_df = apply_imputation(
-        test_df,
-        feature_columns,
-        train_medians,
-    )
+    for name, df in splits.items():
+        processed_splits[name] = apply_imputation(
+            df,
+            feature_columns,
+            train_medians,
+        )
 
     # --------------------------------------------------------
-    # 5. Fit scaler on TRAIN BASELINE
+    # 5. Fit scaler on TRAIN BASELINE only
     # --------------------------------------------------------
 
-    print(
-        "\n[5/8] Fitting scaler on TRAIN baseline..."
-    )
+    print("\n[5/9] Fitting scaler on TRAIN baseline only...")
 
     scaler = fit_scaler(
-        train_df,
+        processed_splits["TRAIN"],
         feature_columns,
     )
 
-    train_df = apply_scaler(
-        train_df,
-        feature_columns,
-        scaler,
-    )
+    for name in processed_splits:
+        processed_splits[name] = apply_scaler(
+            processed_splits[name],
+            feature_columns,
+            scaler,
+        )
 
-    val_df = apply_scaler(
-        val_df,
-        feature_columns,
-        scaler,
-    )
-
-    test_df = apply_scaler(
-        test_df,
-        feature_columns,
-        scaler,
-    )
+    train_df = processed_splits["TRAIN"]
+    val_df = processed_splits["VALIDATION"]
+    calibration_df = processed_splits["CALIBRATION"]
+    promotion_holdout_df = processed_splits["PROMOTION_HOLDOUT"]
+    test_df = processed_splits["TEST"]
 
     # --------------------------------------------------------
-    # 6. Build TRAIN baseline sequences
+    # 6. Build TRAIN sequences
     # --------------------------------------------------------
 
-    print(
-        "\n[6/8] Building TRAIN baseline sequences..."
-    )
+    print("\n[6/9] Building TRAIN baseline sequences...")
 
     train_sequences = build_baseline_sequences(
         train_df,
@@ -872,12 +795,10 @@ def main() -> None:
     )
 
     # --------------------------------------------------------
-    # 7. Build validation/test sequences
+    # 7. Build validation and calibration sequences
     # --------------------------------------------------------
 
-    print(
-        "\n[7/8] Building validation/test sequences..."
-    )
+    print("\n[7/9] Building validation and calibration sequences...")
 
     val_baseline_sequences = build_baseline_sequences(
         val_df,
@@ -885,14 +806,53 @@ def main() -> None:
         SEQUENCE_LENGTH,
     )
 
-    test_baseline_sequences = build_baseline_sequences(
-        test_df,
+    val_eval_sequences = build_sequences(
+        val_df,
         feature_columns,
         SEQUENCE_LENGTH,
     )
 
-    val_eval_sequences = build_sequences(
-        val_df,
+    calibration_baseline_sequences = build_baseline_sequences(
+        calibration_df,
+        feature_columns,
+        SEQUENCE_LENGTH,
+    )
+
+    # --------------------------------------------------------
+    # 8. Build promotion holdout and final test sequences
+    # --------------------------------------------------------
+
+    print("\n[8/9] Building promotion holdout and test sequences...")
+
+    promotion_holdout_baseline_sequences = build_baseline_sequences(
+        promotion_holdout_df,
+        feature_columns,
+        SEQUENCE_LENGTH,
+    )
+
+    promotion_holdout_eval_sequences = build_sequences(
+        promotion_holdout_df,
+        feature_columns,
+        SEQUENCE_LENGTH,
+    )
+
+    promotion_holdout_eval_metadata = build_sequence_metadata(
+        promotion_holdout_df,
+        SEQUENCE_LENGTH,
+    )
+
+    if (
+        len(promotion_holdout_eval_sequences)
+        != len(promotion_holdout_eval_metadata)
+    ):
+        raise RuntimeError(
+            "Promotion holdout sequence/metadata alignment failed: "
+            f"{len(promotion_holdout_eval_sequences)} sequences vs "
+            f"{len(promotion_holdout_eval_metadata)} metadata rows."
+        )
+
+    test_baseline_sequences = build_baseline_sequences(
+        test_df,
         feature_columns,
         SEQUENCE_LENGTH,
     )
@@ -904,58 +864,58 @@ def main() -> None:
     )
 
     # --------------------------------------------------------
-    # 8. Save preprocessing artifacts
+    # 9. Save preprocessing and sequence artifacts
     # --------------------------------------------------------
 
-    print(
-        "\n[8/8] Saving preprocessing artifacts..."
-    )
+    print("\n[9/9] Saving preprocessing and sequence artifacts...")
 
-    joblib.dump(
-        {
-            "scaler": scaler,
-            "train_medians": train_medians,
-            "feature_columns": feature_columns,
-            "sequence_length": SEQUENCE_LENGTH,
-            "train_participants": sorted(
-                train_df["participant_id"]
-                .unique()
-            ),
-            "validation_participants": sorted(
-                val_df["participant_id"]
-                .unique()
-            ),
-            "test_participants": sorted(
-                test_df["participant_id"]
-                .unique()
-            ),
-        },
-        PREPROCESSOR_FILE,
-    )
+    preprocessor = {
+        "scaler": scaler,
+        "train_medians": train_medians,
+        "feature_columns": feature_columns,
+        "sequence_length": SEQUENCE_LENGTH,
+        "train_participants": sorted(
+            train_df["participant_id"].unique().tolist()
+        ),
+        "validation_participants": sorted(
+            val_df["participant_id"].unique().tolist()
+        ),
+        "calibration_participants": sorted(
+            calibration_df["participant_id"].unique().tolist()
+        ),
+        "promotion_holdout_participants": sorted(
+            promotion_holdout_df["participant_id"].unique().tolist()
+        ),
+        "test_participants": sorted(
+            test_df["participant_id"].unique().tolist()
+        ),
+    }
 
-    np.save(
-        TRAIN_SEQUENCES_FILE,
-        train_sequences,
-    )
+    joblib.dump(preprocessor, PREPROCESSOR_FILE)
 
-    np.save(
-        VAL_BASELINE_SEQUENCES_FILE,
-        val_baseline_sequences,
-    )
+    artifacts = {
+        TRAIN_SEQUENCES_FILE: train_sequences,
+        VAL_BASELINE_SEQUENCES_FILE: val_baseline_sequences,
+        VAL_EVAL_SEQUENCES_FILE: val_eval_sequences,
+        CALIBRATION_BASELINE_SEQUENCES_FILE: (
+            calibration_baseline_sequences
+        ),
+        PROMOTION_HOLDOUT_BASELINE_SEQUENCES_FILE: (
+            promotion_holdout_baseline_sequences
+        ),
+        PROMOTION_HOLDOUT_EVAL_SEQUENCES_FILE: (
+            promotion_holdout_eval_sequences
+        ),
+        TEST_BASELINE_SEQUENCES_FILE: test_baseline_sequences,
+        TEST_EVAL_SEQUENCES_FILE: test_eval_sequences,
+    }
 
-    np.save(
-        VAL_EVAL_SEQUENCES_FILE,
-        val_eval_sequences,
-    )
+    for path, sequences in artifacts.items():
+        np.save(path, sequences)
 
-    np.save(
-        TEST_BASELINE_SEQUENCES_FILE,
-        test_baseline_sequences,
-    )
-
-    np.save(
-        TEST_EVAL_SEQUENCES_FILE,
-        test_eval_sequences,
+    promotion_holdout_eval_metadata.to_csv(
+        PROMOTION_HOLDOUT_EVAL_METADATA_FILE,
+        index=False,
     )
 
     # --------------------------------------------------------
@@ -963,45 +923,51 @@ def main() -> None:
     # --------------------------------------------------------
 
     print("\n" + "=" * 70)
+    print("SEQUENCE PREPARATION SUMMARY")
+    print("=" * 70)
 
+    print(f"TRAIN baseline sequences: {train_sequences.shape}")
+    print(f"VALIDATION baseline sequences: {val_baseline_sequences.shape}")
+    print(f"VALIDATION evaluation sequences: {val_eval_sequences.shape}")
     print(
-        f"TRAIN baseline sequences: "
-        f"{train_sequences.shape}"
+        "CALIBRATION baseline sequences: "
+        f"{calibration_baseline_sequences.shape}"
     )
-
     print(
-        f"VALIDATION baseline sequences: "
-        f"{val_baseline_sequences.shape}"
+        "PROMOTION HOLDOUT baseline sequences: "
+        f"{promotion_holdout_baseline_sequences.shape}"
     )
-
     print(
-        f"VALIDATION evaluation sequences: "
-        f"{val_eval_sequences.shape}"
+        "PROMOTION HOLDOUT evaluation sequences: "
+        f"{promotion_holdout_eval_sequences.shape}"
     )
-
     print(
-        f"TEST baseline sequences: "
-        f"{test_baseline_sequences.shape}"
+        "PROMOTION HOLDOUT metadata rows: "
+        f"{len(promotion_holdout_eval_metadata):,}"
     )
+    print(f"TEST baseline sequences: {test_baseline_sequences.shape}")
+    print(f"TEST evaluation sequences: {test_eval_sequences.shape}")
+
+    print(f"Feature count: {len(feature_columns)}")
+    print(f"Sequence length: {SEQUENCE_LENGTH}")
+
+    print("\nPreprocessing safeguards:")
+    print("- Imputation fitted on TRAIN only.")
+    print("- Scaler fitted on TRAIN baseline only.")
+    print("- Calibration is separate from training and validation.")
+    print("- Promotion holdout is separate from training and calibration.")
+    print("- Final TEST remains separate from the promotion process.")
+
+    print("\nSaved artifacts:")
+    for path in artifacts:
+        print(f"- {path.relative_to(PROJECT_ROOT)}")
 
     print(
-        f"TEST evaluation sequences: "
-        f"{test_eval_sequences.shape}"
-    )
-
-    print(
-        f"Feature count: {len(feature_columns)}"
-    )
-
-    print(
-        f"Sequence length: {SEQUENCE_LENGTH}"
-    )
-
-    print(
-        "Scaler fitted using TRAIN baseline windows only."
+        f"- {PROMOTION_HOLDOUT_EVAL_METADATA_FILE.relative_to(PROJECT_ROOT)}"
     )
 
     print("=" * 70)
+    print("Sequence preparation completed successfully.")
 
 
 if __name__ == "__main__":
