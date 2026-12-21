@@ -1,3 +1,4 @@
+
 from pathlib import Path
 import re
 
@@ -22,6 +23,10 @@ OUTPUT_DIR = PROJECT_ROOT / "data" / "processed"
 
 TRAIN_FILE = OUTPUT_DIR / "train_features.csv"
 VAL_FILE = OUTPUT_DIR / "val_features.csv"
+CALIBRATION_FILE = OUTPUT_DIR / "calibration_features.csv"
+PROMOTION_HOLDOUT_FILE = (
+    OUTPUT_DIR / "promotion_holdout_features.csv"
+)
 TEST_FILE = OUTPUT_DIR / "test_features.csv"
 
 
@@ -31,9 +36,22 @@ TEST_FILE = OUTPUT_DIR / "test_features.csv"
 
 RANDOM_STATE = 42
 
-TRAIN_SIZE = 0.70
-VAL_SIZE = 0.15
-TEST_SIZE = 0.15
+EXPECTED_PARTICIPANT_COUNT = 36
+
+TRAIN_COUNT = 20
+VAL_COUNT = 3
+CALIBRATION_COUNT = 3
+PROMOTION_HOLDOUT_COUNT = 4
+
+# Preserve the exact Test participants from Run #21.
+FIXED_TEST_PARTICIPANTS = [
+    "S10",
+    "S14",
+    "S18",
+    "f09",
+    "f14",
+    "f18",
+]
 
 
 # ============================================================
@@ -44,21 +62,11 @@ def get_participant_id(session_id: str) -> str:
     """
     Convert session IDs into the underlying participant ID.
 
-    Examples
-    --------
-    S11     -> S11
-    S11_a   -> S11
-    S11_b   -> S11
-
-    S16     -> S16
-    S16_a   -> S16
-    S16_b   -> S16
-
-    f14_a   -> f14
-    f14_b   -> f14
-
-    This prevents sessions from the same participant from
-    being placed in different train/validation/test splits.
+    Examples:
+        S11_a -> S11
+        S11_b -> S11
+        f14_a -> f14
+        f14_b -> f14
     """
 
     return re.sub(
@@ -66,28 +74,6 @@ def get_participant_id(session_id: str) -> str:
         "",
         str(session_id).strip(),
     )
-
-
-# ============================================================
-# Validate split sizes
-# ============================================================
-
-def validate_split_sizes() -> None:
-    """
-    Ensure train/validation/test proportions sum to 1.
-    """
-
-    total = (
-        TRAIN_SIZE
-        + VAL_SIZE
-        + TEST_SIZE
-    )
-
-    if not abs(total - 1.0) < 1e-9:
-        raise ValueError(
-            "TRAIN_SIZE + VAL_SIZE + TEST_SIZE "
-            "must equal 1.0"
-        )
 
 
 # ============================================================
@@ -117,15 +103,22 @@ def load_features() -> pd.DataFrame:
         "is_baseline",
     }
 
-    missing_columns = (
-        required_columns
-        - set(df.columns)
-    )
+    missing_columns = required_columns - set(df.columns)
 
     if missing_columns:
         raise ValueError(
             "Missing required columns: "
             f"{sorted(missing_columns)}"
+        )
+
+    if df["subject_id"].isna().any():
+        raise ValueError(
+            "subject_id contains missing values."
+        )
+
+    if df["timestamp"].isna().any():
+        raise ValueError(
+            "timestamp contains missing or invalid values."
         )
 
     return df
@@ -139,7 +132,7 @@ def add_participant_id(
     df: pd.DataFrame,
 ) -> pd.DataFrame:
     """
-    Add a participant_id column derived from subject/session ID.
+    Add participant_id derived from subject_id.
     """
 
     df = df.copy()
@@ -150,7 +143,44 @@ def add_participant_id(
         .apply(get_participant_id)
     )
 
+    if df["participant_id"].eq("").any():
+        raise ValueError(
+            "Empty participant_id detected."
+        )
+
     return df
+
+
+# ============================================================
+# Validate split configuration
+# ============================================================
+
+def validate_split_configuration() -> None:
+    """
+    Validate the expected participant counts.
+    """
+
+    total = (
+        TRAIN_COUNT
+        + VAL_COUNT
+        + CALIBRATION_COUNT
+        + PROMOTION_HOLDOUT_COUNT
+        + len(FIXED_TEST_PARTICIPANTS)
+    )
+
+    if total != EXPECTED_PARTICIPANT_COUNT:
+        raise ValueError(
+            "Split counts do not match "
+            f"EXPECTED_PARTICIPANT_COUNT: {total} != "
+            f"{EXPECTED_PARTICIPANT_COUNT}"
+        )
+
+    if len(set(FIXED_TEST_PARTICIPANTS)) != len(
+        FIXED_TEST_PARTICIPANTS
+    ):
+        raise ValueError(
+            "FIXED_TEST_PARTICIPANTS contains duplicates."
+        )
 
 
 # ============================================================
@@ -163,56 +193,112 @@ def split_participants(
     list[str],
     list[str],
     list[str],
+    list[str],
+    list[str],
 ]:
     """
-    Split participants into train/validation/test groups.
+    Split participants into five independent groups.
+
+    Final Test participants are fixed and preserved.
+
+    Remaining participants:
+        Train:              20
+        Validation:          3
+        Calibration:         3
+        Promotion Holdout:   4
     """
 
-    validate_split_sizes()
+    validate_split_configuration()
 
-    if len(participants) < 3:
+    participants = sorted(
+        set(participants)
+    )
+
+    if len(participants) != EXPECTED_PARTICIPANT_COUNT:
         raise ValueError(
-            "At least 3 participants are required "
-            "for train/validation/test splitting."
+            "Unexpected participant count. "
+            f"Expected {EXPECTED_PARTICIPANT_COUNT}, "
+            f"found {len(participants)}."
+        )
+
+    participant_set = set(participants)
+    fixed_test_set = set(FIXED_TEST_PARTICIPANTS)
+
+    missing_test = (
+        fixed_test_set - participant_set
+    )
+
+    if missing_test:
+        raise ValueError(
+            "Previously established Test participants "
+            "are missing from the dataset: "
+            f"{sorted(missing_test)}"
+        )
+
+    remaining = sorted(
+        participant_set - fixed_test_set
+    )
+
+    expected_remaining = (
+        TRAIN_COUNT
+        + VAL_COUNT
+        + CALIBRATION_COUNT
+        + PROMOTION_HOLDOUT_COUNT
+    )
+
+    if len(remaining) != expected_remaining:
+        raise ValueError(
+            "Unexpected number of remaining participants. "
+            f"Expected {expected_remaining}, "
+            f"found {len(remaining)}."
         )
 
     # --------------------------------------------------------
-    # First split:
-    # TRAIN vs temporary
+    # 1. TRAIN vs temporary participants
     # --------------------------------------------------------
 
-    train_participants, temp_participants = (
+    train_participants, temporary = train_test_split(
+        remaining,
+        test_size=(
+            VAL_COUNT
+            + CALIBRATION_COUNT
+            + PROMOTION_HOLDOUT_COUNT
+        ),
+        random_state=RANDOM_STATE,
+    )
+
+    # --------------------------------------------------------
+    # 2. VALIDATION vs remaining temporary participants
+    # --------------------------------------------------------
+
+    val_participants, temporary = train_test_split(
+        temporary,
+        test_size=(
+            CALIBRATION_COUNT
+            + PROMOTION_HOLDOUT_COUNT
+        ),
+        random_state=RANDOM_STATE + 1,
+    )
+
+    # --------------------------------------------------------
+    # 3. CALIBRATION vs PROMOTION HOLDOUT
+    # --------------------------------------------------------
+
+    calibration_participants, promotion_holdout_participants = (
         train_test_split(
-            participants,
-            test_size=(
-                VAL_SIZE
-                + TEST_SIZE
-            ),
-            random_state=RANDOM_STATE,
+            temporary,
+            test_size=PROMOTION_HOLDOUT_COUNT,
+            random_state=RANDOM_STATE + 2,
         )
     )
 
-    # --------------------------------------------------------
-    # Second split:
-    # VALIDATION vs TEST
-    # --------------------------------------------------------
-
-    relative_test_size = (
-        TEST_SIZE
-        / (VAL_SIZE + TEST_SIZE)
-    )
-
-    val_participants, test_participants = (
-        train_test_split(
-            temp_participants,
-            test_size=relative_test_size,
-            random_state=RANDOM_STATE,
-        )
-    )
+    test_participants = FIXED_TEST_PARTICIPANTS.copy()
 
     return (
         sorted(train_participants),
         sorted(val_participants),
+        sorted(calibration_participants),
+        sorted(promotion_holdout_participants),
         sorted(test_participants),
     )
 
@@ -222,49 +308,65 @@ def split_participants(
 # ============================================================
 
 def verify_no_leakage(
-    train_participants: list[str],
-    val_participants: list[str],
-    test_participants: list[str],
+    splits: dict[str, list[str]],
 ) -> None:
     """
-    Verify that no participant appears in more than one split.
+    Ensure no participant appears in multiple splits.
     """
 
-    train_set = set(train_participants)
-    val_set = set(val_participants)
-    test_set = set(test_participants)
+    names = list(splits)
 
-    train_val_overlap = (
-        train_set
-        & val_set
-    )
+    for index, first_name in enumerate(names):
+        first_set = set(splits[first_name])
 
-    train_test_overlap = (
-        train_set
-        & test_set
-    )
+        for second_name in names[index + 1:]:
+            second_set = set(splits[second_name])
 
-    val_test_overlap = (
-        val_set
-        & test_set
-    )
+            overlap = first_set & second_set
 
-    if train_val_overlap:
+            if overlap:
+                raise RuntimeError(
+                    f"Participant leakage between "
+                    f"{first_name} and {second_name}: "
+                    f"{sorted(overlap)}"
+                )
+
+
+# ============================================================
+# Verify complete participant assignment
+# ============================================================
+
+def verify_complete_assignment(
+    all_participants: list[str],
+    splits: dict[str, list[str]],
+) -> None:
+    """
+    Ensure every participant belongs to exactly one split.
+    """
+
+    assigned = []
+
+    for participant_list in splits.values():
+        assigned.extend(participant_list)
+
+    if len(assigned) != len(set(assigned)):
         raise RuntimeError(
-            "Participant leakage between TRAIN and VALIDATION: "
-            f"{sorted(train_val_overlap)}"
+            "Duplicate participant assignment detected."
         )
 
-    if train_test_overlap:
-        raise RuntimeError(
-            "Participant leakage between TRAIN and TEST: "
-            f"{sorted(train_test_overlap)}"
-        )
+    missing = (
+        set(all_participants) - set(assigned)
+    )
 
-    if val_test_overlap:
+    unexpected = (
+        set(assigned) - set(all_participants)
+    )
+
+    if missing or unexpected:
         raise RuntimeError(
-            "Participant leakage between VALIDATION and TEST: "
-            f"{sorted(val_test_overlap)}"
+            "Participant assignment is incomplete. "
+            f"Missing: {sorted(missing)}. "
+            f"Unexpected: {sorted(unexpected)}."
         )
 
 
@@ -276,11 +378,7 @@ def verify_session_variants(
     df: pd.DataFrame,
 ) -> None:
     """
-    Verify that subject/session variants map to exactly one
-    participant.
-
-    Example:
-        S11_a and S11_b must map to S11.
+    Verify that session variants map to one participant.
     """
 
     mapping = (
@@ -296,18 +394,7 @@ def verify_session_variants(
     for participant_id, group in mapping.groupby(
         "participant_id"
     ):
-
-        subject_ids = set(
-            group["subject_id"]
-        )
-
-        expected_ids = {
-            participant_id,
-        }
-
-        # Every variant must begin with the participant ID.
-        for subject_id in subject_ids:
-
+        for subject_id in group["subject_id"]:
             normalized = get_participant_id(
                 subject_id
             )
@@ -329,13 +416,11 @@ def save_split(
     output_file: Path,
 ) -> None:
     """
-    Save all rows belonging to the selected participants.
+    Save all rows belonging to selected participants.
     """
 
     split_df = df[
-        df["participant_id"].isin(
-            participants
-        )
+        df["participant_id"].isin(participants)
     ].copy()
 
     split_df = (
@@ -351,70 +436,28 @@ def save_split(
         .reset_index(drop=True)
     )
 
+    actual_participants = set(
+        split_df["participant_id"].unique()
+    )
+
+    expected_participants = set(participants)
+
+    if actual_participants != expected_participants:
+        raise RuntimeError(
+            f"Saved participant mismatch for {output_file.name}. "
+            f"Expected {sorted(expected_participants)}, "
+            f"found {sorted(actual_participants)}."
+        )
+
     split_df.to_csv(
         output_file,
         index=False,
     )
 
     print(
-        f"Saved {len(split_df):,} rows → "
+        f"Saved {len(split_df):,} rows -> "
         f"{output_file.name}"
     )
-
-
-# ============================================================
-# Print participant/session mapping
-# ============================================================
-
-def print_participant_mapping(
-    df: pd.DataFrame,
-) -> None:
-    """
-    Print participants that contain multiple session variants.
-    """
-
-    mapping = (
-        df[
-            [
-                "participant_id",
-                "subject_id",
-            ]
-        ]
-        .drop_duplicates()
-        .sort_values(
-            [
-                "participant_id",
-                "subject_id",
-            ]
-        )
-    )
-
-    print("\nParticipant mapping:")
-    print("-" * 70)
-
-    found_variants = False
-
-    for participant_id, group in mapping.groupby(
-        "participant_id"
-    ):
-
-        sessions = (
-            group["subject_id"]
-            .tolist()
-        )
-
-        if len(sessions) > 1:
-
-            found_variants = True
-
-            print(
-                f"{participant_id} → {sessions}"
-            )
-
-    if not found_variants:
-        print(
-            "No multi-session participant variants found."
-        )
 
 
 # ============================================================
@@ -426,46 +469,30 @@ def print_split_summary(
     df: pd.DataFrame,
 ) -> None:
     """
-    Print useful statistics for one split.
+    Print participant, session, row and baseline statistics.
     """
 
-    participants = (
-        df["participant_id"]
-        .nunique()
-    )
+    print(f"\n{name}")
+    print("-" * 55)
 
-    sessions = (
-        df["subject_id"]
-        .nunique()
-    )
-
-    rows = len(df)
-
-    baseline_windows = int(
-        df["is_baseline"]
-        .sum()
+    print(
+        f"Participants     : "
+        f"{df['participant_id'].nunique()}"
     )
 
     print(
-        f"\n{name}"
-    )
-
-    print("-" * 50)
-
-    print(
-        f"Participants     : {participants}"
+        f"Sessions         : "
+        f"{df['subject_id'].nunique()}"
     )
 
     print(
-        f"Sessions         : {sessions}"
+        f"Rows             : "
+        f"{len(df):,}"
     )
 
     print(
-        f"Rows             : {rows:,}"
-    )
-
-    print(
-        f"Baseline windows : {baseline_windows:,}"
+        f"Baseline windows : "
+        f"{int(df['is_baseline'].sum()):,}"
     )
 
 
@@ -474,56 +501,27 @@ def print_split_summary(
 # ============================================================
 
 def main() -> None:
+    print("=" * 70)
+    print("Five-way participant-level dataset split")
+    print("=" * 70)
 
-    print("=" * 70)
-    print("Participant-level dataset split")
-    print("=" * 70)
+    validate_split_configuration()
 
     # --------------------------------------------------------
-    # Load
+    # Load and prepare data
     # --------------------------------------------------------
 
     df = load_features()
+    df = add_participant_id(df)
 
-    print(
-        f"\nLoaded rows: {len(df):,}"
-    )
-
-    # --------------------------------------------------------
-    # Add participant ID
-    # --------------------------------------------------------
-
-    df = add_participant_id(
-        df
-    )
-
-    # --------------------------------------------------------
-    # Verify participant/session mapping
-    # --------------------------------------------------------
-
-    print_participant_mapping(
-        df
-    )
-
-    verify_session_variants(
-        df
-    )
-
-    # --------------------------------------------------------
-    # Get unique participants
-    # --------------------------------------------------------
+    verify_session_variants(df)
 
     participants = sorted(
-        df["participant_id"]
-        .dropna()
-        .unique()
-        .tolist()
+        df["participant_id"].unique().tolist()
     )
 
-    print(
-        f"\nTotal participants: "
-        f"{len(participants)}"
-    )
+    print(f"\nLoaded rows: {len(df):,}")
+    print(f"Total participants: {len(participants)}")
 
     # --------------------------------------------------------
     # Split
@@ -532,51 +530,58 @@ def main() -> None:
     (
         train_participants,
         val_participants,
+        calibration_participants,
+        promotion_holdout_participants,
         test_participants,
-    ) = split_participants(
-        participants
-    )
+    ) = split_participants(participants)
+
+    splits = {
+        "TRAIN": train_participants,
+        "VALIDATION": val_participants,
+        "CALIBRATION": calibration_participants,
+        "PROMOTION_HOLDOUT": promotion_holdout_participants,
+        "TEST": test_participants,
+    }
 
     # --------------------------------------------------------
-    # Verify leakage
+    # Verify assignments
     # --------------------------------------------------------
 
-    verify_no_leakage(
-        train_participants,
-        val_participants,
-        test_participants,
+    verify_no_leakage(splits)
+
+    verify_complete_assignment(
+        participants,
+        splits,
     )
+
+    expected_counts = {
+        "TRAIN": TRAIN_COUNT,
+        "VALIDATION": VAL_COUNT,
+        "CALIBRATION": CALIBRATION_COUNT,
+        "PROMOTION_HOLDOUT": PROMOTION_HOLDOUT_COUNT,
+        "TEST": len(FIXED_TEST_PARTICIPANTS),
+    }
+
+    for name, expected_count in expected_counts.items():
+        actual_count = len(splits[name])
+
+        if actual_count != expected_count:
+            raise RuntimeError(
+                f"{name} participant count mismatch: "
+                f"expected {expected_count}, "
+                f"found {actual_count}."
+            )
 
     # --------------------------------------------------------
     # Print participant lists
     # --------------------------------------------------------
 
-    print(
-        f"Train participants: "
-        f"{len(train_participants)}"
-    )
-
-    print(
-        f"Validation participants: "
-        f"{len(val_participants)}"
-    )
-
-    print(
-        f"Test participants: "
-        f"{len(test_participants)}"
-    )
-
-    print("\nTrain participants:")
-    print(train_participants)
-
-    print("\nValidation participants:")
-    print(val_participants)
-
-    print("\nTest participants:")
-    print(test_participants)
+    for name, participant_list in splits.items():
+        print(f"\n{name} participants ({len(participant_list)}):")
+        print(participant_list)
 
     # --------------------------------------------------------
-    # Save
+    # Save all splits
     # --------------------------------------------------------
 
     OUTPUT_DIR.mkdir(
@@ -584,85 +589,76 @@ def main() -> None:
         exist_ok=True,
     )
 
-    save_split(
-        df,
-        train_participants,
-        TRAIN_FILE,
-    )
+    output_files = {
+        "TRAIN": TRAIN_FILE,
+        "VALIDATION": VAL_FILE,
+        "CALIBRATION": CALIBRATION_FILE,
+        "PROMOTION_HOLDOUT": PROMOTION_HOLDOUT_FILE,
+        "TEST": TEST_FILE,
+    }
 
-    save_split(
-        df,
-        val_participants,
-        VAL_FILE,
-    )
-
-    save_split(
-        df,
-        test_participants,
-        TEST_FILE,
-    )
+    for name, output_file in output_files.items():
+        save_split(
+            df,
+            splits[name],
+            output_file,
+        )
 
     # --------------------------------------------------------
-    # Load saved splits for verification
+    # Reload and verify saved files
     # --------------------------------------------------------
 
-    train_df = pd.read_csv(
-        TRAIN_FILE
-    )
+    reloaded_splits = {}
 
-    val_df = pd.read_csv(
-        VAL_FILE
-    )
+    for name, output_file in output_files.items():
+        split_df = pd.read_csv(output_file)
 
-    test_df = pd.read_csv(
-        TEST_FILE
-    )
+        reloaded_splits[name] = split_df
 
-    # --------------------------------------------------------
-    # Print summaries
-    # --------------------------------------------------------
+        if set(split_df["participant_id"].unique()) != set(
+            splits[name]
+        ):
+            raise RuntimeError(
+                f"Reloaded {name} participants do not match "
+                "the original assignment."
+            )
 
-    print_split_summary(
-        "TRAIN",
-        train_df,
-    )
-
-    print_split_summary(
-        "VALIDATION",
-        val_df,
-    )
-
-    print_split_summary(
-        "TEST",
-        test_df,
-    )
+        print_split_summary(
+            name,
+            split_df,
+        )
 
     # --------------------------------------------------------
-    # Final participant leakage verification
+    # Final leakage verification
     # --------------------------------------------------------
+
+    reloaded_participants = {
+        name: sorted(
+            split_df["participant_id"].unique().tolist()
+        )
+        for name, split_df in reloaded_splits.items()
+    }
 
     verify_no_leakage(
-        sorted(
-            train_df["participant_id"]
-            .unique()
-        ),
-        sorted(
-            val_df["participant_id"]
-            .unique()
-        ),
-        sorted(
-            test_df["participant_id"]
-            .unique()
-        ),
+        reloaded_participants
     )
 
+    verify_complete_assignment(
+        participants,
+        reloaded_participants,
+    )
+
+    if reloaded_participants["TEST"] != sorted(
+        FIXED_TEST_PARTICIPANTS
+    ):
+        raise RuntimeError(
+            "Final Test participants changed unexpectedly."
+        )
+
     print("\n" + "=" * 70)
-    print(
-        "Participant-level split complete."
-    )
-    print(
-        "No participant leakage detected."
-    )
+    print("Five-way participant-level split completed.")
+    print("No participant leakage detected.")
+    print("Original Final Test participants preserved.")
     print("=" * 70)
 
 
