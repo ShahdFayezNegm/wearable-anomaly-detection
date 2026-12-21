@@ -37,35 +37,6 @@ jobs:
       - name: Run tests
         run: |
           python -m pytest -q
-
-      # ======================================================
-      # 3. Download PhysioNet dataset
-      # ======================================================
-
-      - name: Download PhysioNet dataset
-        run: |
-          DATASET_PARENT="data/raw/wearable-device-dataset-from-induced-stress-and-structured-exercise-sessions-1.0.1"
-
-          mkdir -p "$DATASET_PARENT"
-
-          wget \
-            -r -N -c -np \
-            -nH \
-            --cut-dirs=3 \
-            -R "index.html*" \
-            --tries=10 \
-            --waitretry=5 \
-            --timeout=30 \
-            --read-timeout=30 \
-            --retry-connrefused \
-            --retry-on-http-error=429,500,502,503,504 \
-            -P "$DATASET_PARENT" \
-            https://physionet.org/files/wearable-device-dataset/1.0.1/Wearable_Dataset/
-
-          test -d "$DATASET_PARENT/Wearable_Dataset"
-
-          echo "PhysioNet dataset download completed."
-
       # ======================================================
       # 3. Download PhysioNet dataset with retry
       # ======================================================
