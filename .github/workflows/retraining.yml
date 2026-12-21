@@ -353,4 +353,5 @@ jobs:
             models/retraining/candidate_model.pt
             models/retraining/candidate_threshold.json
             models/retraining/candidate_history.csv
-          if-no-files-found: ignore
+            models/retraining/promotion_holdout_evaluation.csv
+
