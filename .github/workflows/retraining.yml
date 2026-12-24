@@ -38,6 +38,62 @@ jobs:
       - name: Run tests
         run: |
           python -m pytest -q
+      
+      # ======================================================
+      # 2.1. Verify Databricks MLflow connection
+      # ======================================================
+
+      - name: Test Databricks MLflow connection
+        env:
+          DATABRICKS_HOST: ${{ vars.DATABRICKS_HOST }}
+          DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
+          MLFLOW_EXPERIMENT_ID: ${{ vars.MLFLOW_EXPERIMENT_ID }}
+        run: |
+          python - <<'PY'
+          import os
+          import mlflow
+
+          required = [
+              "DATABRICKS_HOST",
+              "DATABRICKS_TOKEN",
+              "MLFLOW_EXPERIMENT_ID",
+          ]
+
+          for name in required:
+              if not os.getenv(name):
+                  raise RuntimeError(
+                      f"Missing required GitHub setting: {name}"
+                  )
+
+          mlflow.set_tracking_uri("databricks")
+
+          experiment_id = os.environ["MLFLOW_EXPERIMENT_ID"]
+
+          mlflow.set_experiment(
+              experiment_id=experiment_id
+          )
+
+          with mlflow.start_run(
+              run_name="github-actions-connection-check"
+          ):
+              mlflow.log_param(
+                  "integration_test",
+                  "github_actions"
+              )
+
+              mlflow.log_metric(
+                  "connection_check",
+                  1.0
+              )
+
+              mlflow.set_tag(
+                  "project",
+                  "wearable-anomaly-detection"
+              )
+
+          print("Databricks MLflow connection verified.")
+          PY
+
       # ======================================================
       # 3. Download PhysioNet dataset with retry
       # ======================================================
